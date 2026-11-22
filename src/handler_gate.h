@@ -40,6 +40,7 @@ typedef enum _AC_HANDLER_ID
 
 #define AC_GATE_FLAG_BYTES       32
 #define AC_GATE_FLAG_BITS        (AC_GATE_FLAG_BYTES * 8)
+#define AC_GATE_SIG_BYTES        64
 
 #define AC_GATE_BIT_INDEX(id)    ((UCHAR)(((ULONG)(id) * 0x3Cu ^ 0x1Fu) & (AC_GATE_FLAG_BITS - 1)))
 
@@ -49,7 +50,7 @@ typedef struct _AC_GATE_PUSH
     ULONG   Magic;
     ULONG   Epoch;
     UCHAR   Flags[AC_GATE_FLAG_BYTES];
-    ULONG64 ValidationCookie;
+    UCHAR   Signature[AC_GATE_SIG_BYTES];
 } AC_GATE_PUSH, *PAC_GATE_PUSH;
 #pragma pack(pop)
 

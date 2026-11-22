@@ -5,16 +5,92 @@
 #include "strings.h"
 #include "game_integrity.h"
 
-#define HOOK_PROCESS_STRIP_MASK   (0x0001u | 0x0002u | 0x0008u | 0x0020u | 0x0040u | 0x0200u | 0x0800u)
+#define HOOK_PROCESS_STRIP_MASK   (0x0001u | 0x0002u | 0x0008u | 0x0010u | 0x0020u | 0x0040u | 0x0200u | 0x0800u)
 #define HOOK_THREAD_STRIP_MASK    (0x0001u | 0x0002u | 0x0010u | 0x0020u | 0x0080u | 0x0100u | 0x0200u)
 
 #define KUSER_SHARED_SYSTEMTIME   0xFFFFF78000000014ULL
+
+#define HOOK_DEDUP_SLOTS          64
+#define HOOK_DEDUP_WINDOW_100NS   (30ULL * 10000000ULL)
+
+NTKERNELAPI BOOLEAN NTAPI PsIsProtectedProcess(PEPROCESS Process);
+NTKERNELAPI BOOLEAN NTAPI PsIsProtectedProcessLight(PEPROCESS Process);
+
+typedef struct _HOOK_DEDUP_SLOT
+{
+    HANDLE      CallerPid;
+    HANDLE      TargetPid;
+    ULONG       Flags;
+    ACCESS_MASK Reported;
+    ULONG64     LastReport;
+} HOOK_DEDUP_SLOT, *PHOOK_DEDUP_SLOT;
 
 static volatile LONG  g_Initialized   = 0;
 static volatile LONG  g_CbRegistered  = 0;
 static PVOID          g_ObRegHandle   = NULL;
 static volatile LONG  g_ThreadNotifyArmed = 0;
 
+static HOOK_DEDUP_SLOT g_Dedup[HOOK_DEDUP_SLOTS];
+static KSPIN_LOCK      g_DedupLock;
+
+// csrss, services, wininit and the av engines all run protected (light) and
+// need real access to the game to keep the system working. getting there takes
+// a microsoft-issued protected signer, which a cheat does not have.
+static BOOLEAN CallerIsTrusted(PEPROCESS caller)
+{
+    if (caller == PsInitialSystemProcess) return TRUE;
+    return PsIsProtectedProcess(caller) || PsIsProtectedProcessLight(caller);
+}
+
+// the strip always happens; this only decides whether it is worth another set
+// of records. a caller polling the game in a loop would otherwise push real
+// detections out of the ring.
+static BOOLEAN ShouldReportStrip(HANDLE callerPid, HANDLE targetPid, ULONG flags, ACCESS_MASK stripped)
+{
+    ULONG64 now = KeQueryInterruptTime();
+    BOOLEAN report = TRUE;
+
+    KIRQL irql;
+    KeAcquireSpinLock(&g_DedupLock, &irql);
+
+    PHOOK_DEDUP_SLOT slot = NULL;
+    PHOOK_DEDUP_SLOT oldest = &g_Dedup[0];
+    for (ULONG i = 0; i < HOOK_DEDUP_SLOTS; i++)
+    {
+        PHOOK_DEDUP_SLOT s = &g_Dedup[i];
+        if (s->CallerPid == callerPid && s->TargetPid == targetPid && s->Flags == flags)
+        {
+            slot = s;
+            break;
+        }
+        if (s->LastReport < oldest->LastReport) oldest = s;
+    }
+
+    if (slot && (now - slot->LastReport) < HOOK_DEDUP_WINDOW_100NS)
+    {
+        if ((stripped & ~slot->Reported) == 0)
+        {
+            report = FALSE;
+        }
+        else
+        {
+            slot->Reported |= stripped;
+            slot->LastReport = now;
+        }
+    }
+    else
+    {
+        if (!slot) slot = oldest;
+        slot->CallerPid = callerPid;
+        slot->TargetPid = targetPid;
+        slot->Flags = flags;
+        slot->Reported = stripped;
+        slot->LastReport = now;
+    }
+
+    KeReleaseSpinLock(&g_DedupLock, irql);
+    return report;
+}
 
 static VOID FillCallerImage(PEPROCESS caller, WIRE_HOOK_AUDIT *rec)
 {
@@ -102,7 +178,8 @@ static BOOLEAN ShouldStripForProcess(PEPROCESS caller, PEPROCESS target)
     if (!caller || !target) return FALSE;
     if (caller == target) return FALSE;
     HANDLE pid = PsGetProcessId(target);
-    return GameIntegrityIsProtectedPid(pid);
+    if (!GameIntegrityIsProtectedPid(pid)) return FALSE;
+    return !CallerIsTrusted(caller);
 }
 
 static OB_PREOP_CALLBACK_STATUS ObjectPreCallback(PVOID RegistrationContext,
@@ -163,13 +240,16 @@ static OB_PREOP_CALLBACK_STATUS ObjectPreCallback(PVOID RegistrationContext,
     HANDLE callerPid = PsGetProcessId(caller);
     HANDLE targetPid = PsGetProcessId(target);
 
+    flagBits |= (isThread ? WIRE_HANDLE_FLAG_THREAD : 0);
+    if (!ShouldReportStrip(callerPid, targetPid, flagBits, stripped)) return OB_PREOP_SUCCESS;
+
     WIRE_HANDLE_AUDIT hrec;
     RtlZeroMemory(&hrec, sizeof(hrec));
     hrec.CallerProcessId = (ULONG64)(ULONG_PTR)callerPid;
     hrec.TargetProcessId = (ULONG64)(ULONG_PTR)targetPid;
     hrec.OriginalAccess = (ULONG)original;
     hrec.StrippedAccess = (ULONG)stripped;
-    hrec.Flags = flagBits | (isThread ? WIRE_HANDLE_FLAG_THREAD : 0);
+    hrec.Flags = flagBits;
     FillCallerImageHandle(caller, &hrec);
 
     (VOID)EventsReportHandleAudit(&hrec);
@@ -201,6 +281,8 @@ static OB_PREOP_CALLBACK_STATUS ObjectPreCallback(PVOID RegistrationContext,
 NTSTATUS HookAuditInit(VOID)
 {
     if (InterlockedCompareExchange(&g_Initialized, 1, 0) != 0) return STATUS_SUCCESS;
+    KeInitializeSpinLock(&g_DedupLock);
+    RtlZeroMemory(g_Dedup, sizeof(g_Dedup));
     g_ObRegHandle = NULL;
     InterlockedExchange(&g_CbRegistered, 0);
     InterlockedExchange(&g_ThreadNotifyArmed, 0);

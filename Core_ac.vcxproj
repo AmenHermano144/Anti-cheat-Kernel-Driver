@@ -71,6 +71,7 @@
     <Link>
       <AdditionalDependencies>ntoskrnl.lib;hal.lib;ksecdd.lib;cng.lib;fltMgr.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <EntryPointSymbol>DriverEntry</EntryPointSymbol>
+      <AdditionalOptions>/INTEGRITYCHECK %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -84,6 +85,7 @@
     <Link>
       <AdditionalDependencies>ntoskrnl.lib;hal.lib;ksecdd.lib;cng.lib;fltMgr.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <EntryPointSymbol>DriverEntry</EntryPointSymbol>
+      <AdditionalOptions>/INTEGRITYCHECK %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -147,6 +149,7 @@
     <ClInclude Include="src\wire_records.h" />
     <ClInclude Include="src\events.h" />
     <ClInclude Include="src\crypto.h" />
+    <ClInclude Include="src\backend_pubkey.h" />
     <ClInclude Include="src\byovd_scanner.h" />
     <ClInclude Include="src\driver_ts_blacklist.h" />
     <ClInclude Include="src\kldr.h" />

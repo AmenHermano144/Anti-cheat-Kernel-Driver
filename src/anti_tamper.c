@@ -1,5 +1,7 @@
 #include "anti_tamper.h"
 #include "events.h"
+#include "ac_asm.h"
+#include <bcrypt.h>
 
 #define IA32_LSTAR_MSR          0xC0000082
 #define IA32_DEBUGCTL_MSR       0x000001D9
@@ -19,10 +21,19 @@ VOID AcTamperInitBootCookie(VOID)
     g_Core.BootPerfCounter = perf;
 
     ULONG64 tsc = __rdtsc();
-    ULONG64 seed = perf.QuadPart ^ tsc ^ ((ULONG64)PsGetCurrentProcessId() << 17);
 
-    g_Core.BootCookie[0] = seed;
-    g_Core.BootCookie[1] = ~seed;
+    // the pair is stored as { mask, mask ^ cookie }, so the two halves have to
+    // be independent. seed / ~seed made CoreBootCookie() a constant.
+    ULONG64 rnd[2];
+    if (!NT_SUCCESS(BCryptGenRandom(NULL, (PUCHAR)rnd, sizeof(rnd), BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
+    {
+        rnd[0] = AcSplitMix64(perf.QuadPart ^ tsc ^ ((ULONG64)PsGetCurrentProcessId() << 17));
+        rnd[1] = AcSplitMix64(rnd[0] ^ AcRdtscSerialized() ^ (ULONG64)(ULONG_PTR)&g_Core);
+    }
+
+    g_Core.BootCookie[0] = rnd[1];
+    g_Core.BootCookie[1] = rnd[1] ^ rnd[0];
+    RtlSecureZeroMemory(rnd, sizeof(rnd));
 
     g_StackCookieRef[0] = tsc ^ 0xA5A5A5A5A5A5A5A5ULL;
     g_StackCookieRef[1] = ~g_StackCookieRef[0];

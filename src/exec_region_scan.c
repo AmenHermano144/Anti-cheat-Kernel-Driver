@@ -101,18 +101,16 @@ static VOID WalkAndReport(PCORE_SYSTEM_BIG_POOL_INFORMATION info, BOOLEAN emitEv
 
         UCHAR firstBytes[64] = { 0 };
         ULONG firstLen = 0;
-        if (MmIsAddressValid((PVOID)addr))
+
+        // the allocation can be freed between the enumeration and this read,
+        // and seh does not catch a fault on an unmapped kernel address.
+        SIZE_T copy = (size < sizeof(firstBytes)) ? (SIZE_T)size : sizeof(firstBytes);
+        SIZE_T copied = 0;
+        MM_COPY_ADDRESS src;
+        src.VirtualAddress = (PVOID)addr;
+        if (NT_SUCCESS(MmCopyMemory(firstBytes, src, copy, MM_COPY_MEMORY_VIRTUAL, &copied)))
         {
-            __try
-            {
-                SIZE_T copy = (size < sizeof(firstBytes)) ? (SIZE_T)size : sizeof(firstBytes);
-                RtlCopyMemory(firstBytes, (PVOID)addr, copy);
-                firstLen = (ULONG)copy;
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                firstLen = 0;
-            }
+            firstLen = (ULONG)copied;
         }
 
         ULONG flags = 0;

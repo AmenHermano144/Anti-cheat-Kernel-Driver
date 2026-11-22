@@ -1,7 +1,8 @@
 #include "usermod.h"
 #include "imports.h"
 
-#pragma pack(push, 1)
+#define USERMOD_MAX_MODULES 1024
+
 typedef struct _CORE_LDR_DATA_TABLE_ENTRY
 {
     LIST_ENTRY     InLoadOrderLinks;
@@ -26,13 +27,31 @@ typedef struct _CORE_PEB_LDR_DATA
 
 typedef struct _CORE_PEB
 {
-    UCHAR  Reserved1[2];
+    UCHAR  InheritedAddressSpace;
+    UCHAR  ReadImageFileExecOptions;
     UCHAR  BeingDebugged;
-    UCHAR  Reserved2[1];
-    PVOID  Reserved3[2];
+    UCHAR  BitField;
+    PVOID  Mutant;
+    PVOID  ImageBaseAddress;
     PCORE_PEB_LDR_DATA Ldr;
 } CORE_PEB, *PCORE_PEB;
-#pragma pack(pop)
+
+// these mirror the native x64 layouts, so they must keep natural alignment.
+C_ASSERT(FIELD_OFFSET(CORE_PEB, Ldr) == 0x18);
+C_ASSERT(FIELD_OFFSET(CORE_PEB_LDR_DATA, InLoadOrderModuleList) == 0x10);
+C_ASSERT(FIELD_OFFSET(CORE_LDR_DATA_TABLE_ENTRY, DllBase) == 0x30);
+C_ASSERT(FIELD_OFFSET(CORE_LDR_DATA_TABLE_ENTRY, SizeOfImage) == 0x40);
+C_ASSERT(FIELD_OFFSET(CORE_LDR_DATA_TABLE_ENTRY, BaseDllName) == 0x58);
+
+// everything behind the peb belongs to the target process. probe so a pointer
+// swapped for a kernel address gets rejected, and copy out before looking at
+// it so the contents can't change between the check and the use. raises, so
+// only call it under __try.
+static VOID ReadUser(PVOID dst, const VOID *src, SIZE_T len)
+{
+    ProbeForRead((PVOID)src, len, 1);
+    RtlCopyMemory(dst, src, len);
+}
 
 NTSTATUS UsermodWalkProcessModules(HANDLE ProcessId, USERMOD_ITER_CB cb, PVOID userCtx)
 {
@@ -46,39 +65,53 @@ NTSTATUS UsermodWalkProcessModules(HANDLE ProcessId, USERMOD_ITER_CB cb, PVOID u
     KeStackAttachProcess(proc, &apc);
 
     PCORE_PEB peb = (PCORE_PEB)PsGetProcessPeb(proc);
-    if (!peb || !peb->Ldr)
+    if (!peb)
     {
         KeUnstackDetachProcess(&apc);
         ObDereferenceObject(proc);
         return STATUS_NOT_FOUND;
     }
 
+    s = STATUS_SUCCESS;
     __try
     {
-        PLIST_ENTRY head = &peb->Ldr->InLoadOrderModuleList;
-        PLIST_ENTRY node = head->Flink;
-        ULONG guard = 0;
+        CORE_PEB pebCopy;
+        ReadUser(&pebCopy, peb, sizeof(pebCopy));
 
-        while (node && node != head && guard < 1024)
+        if (!pebCopy.Ldr)
         {
-            PCORE_LDR_DATA_TABLE_ENTRY e = CONTAINING_RECORD(node, CORE_LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
-            USERMOD_ITER_CB_CTX ctx;
-            ctx.OpaqueBase = e->DllBase;
-            ctx.Size = e->SizeOfImage;
-            ctx.NamePtr = e->BaseDllName.Buffer;
-            ctx.NameLen = e->BaseDllName.Length;
+            s = STATUS_NOT_FOUND;
+        }
+        else
+        {
+            PLIST_ENTRY head = &pebCopy.Ldr->InLoadOrderModuleList;
+            LIST_ENTRY headCopy;
+            ReadUser(&headCopy, head, sizeof(headCopy));
 
-            if (!cb(&ctx, userCtx)) break;
+            PLIST_ENTRY node = headCopy.Flink;
+            for (ULONG guard = 0; node && node != head && guard < USERMOD_MAX_MODULES; guard++)
+            {
+                CORE_LDR_DATA_TABLE_ENTRY e;
+                ReadUser(&e, CONTAINING_RECORD(node, CORE_LDR_DATA_TABLE_ENTRY, InLoadOrderLinks), sizeof(e));
 
-            node = node->Flink;
-            guard++;
+                USERMOD_ITER_CB_CTX ctx;
+                ctx.OpaqueBase = e.DllBase;
+                ctx.Size = e.SizeOfImage;
+                ctx.NamePtr = e.BaseDllName.Buffer;
+                ctx.NameLen = e.BaseDllName.Length;
+
+                if (!cb(&ctx, userCtx)) break;
+
+                node = e.InLoadOrderLinks.Flink;
+            }
         }
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
+        s = GetExceptionCode();
     }
 
     KeUnstackDetachProcess(&apc);
     ObDereferenceObject(proc);
-    return STATUS_SUCCESS;
+    return s;
 }

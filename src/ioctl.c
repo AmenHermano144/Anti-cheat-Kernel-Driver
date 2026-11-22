@@ -95,27 +95,45 @@ static const AC_OP_VERSION_ENTRY g_OpVersions[] =
 #define AC_MUX_HEADER_VERSION 0x00000001u
 #define AC_MUX_BODY_MAX       0x00010000u
 
+#define AC_MUX_DIR_REQUEST    0x00000001u
+#define AC_MUX_DIR_RESPONSE   0x00000002u
+
 #pragma pack(push, 1)
+// both directions share one key, so the direction word keeps a request and
+// its response from ever using the same gcm nonce.
+typedef struct _AC_MUX_NONCE
+{
+    ULONG   Direction;
+    ULONG64 Sequence;
+} AC_MUX_NONCE, *PAC_MUX_NONCE;
+
 typedef struct _AC_MUX_INPUT_HEADER
 {
-    ULONG Magic;
-    ULONG HeaderVersion;
-    ULONG Operation;
-    ULONG OperationVersion;
-    UCHAR Nonce[12];
-    ULONG CiphertextLen;
+    ULONG        Magic;
+    ULONG        HeaderVersion;
+    ULONG        Operation;
+    ULONG        OperationVersion;
+    AC_MUX_NONCE Nonce;
+    ULONG        CiphertextLen;
 } AC_MUX_INPUT_HEADER, *PAC_MUX_INPUT_HEADER;
 
 typedef struct _AC_MUX_OUTPUT_HEADER
 {
-    ULONG Magic;
-    ULONG HeaderVersion;
-    ULONG Status;
-    ULONG Reserved;
-    UCHAR Nonce[12];
-    ULONG CiphertextLen;
+    ULONG        Magic;
+    ULONG        HeaderVersion;
+    ULONG        Status;
+    ULONG        Reserved;
+    AC_MUX_NONCE Nonce;
+    ULONG        CiphertextLen;
 } AC_MUX_OUTPUT_HEADER, *PAC_MUX_OUTPUT_HEADER;
 #pragma pack(pop)
+
+C_ASSERT(sizeof(AC_MUX_NONCE) == 12);
+
+// everything ahead of the nonce goes in as gcm associated data, so the op
+// selector and the response status are covered by the tag.
+#define AC_MUX_INPUT_AAD_LEN  FIELD_OFFSET(AC_MUX_INPUT_HEADER, Nonce)
+#define AC_MUX_OUTPUT_AAD_LEN FIELD_OFFSET(AC_MUX_OUTPUT_HEADER, Nonce)
 
 static NTSTATUS CompleteIrp(PIRP Irp, NTSTATUS Status, ULONG Info)
 {
@@ -366,28 +384,43 @@ static NTSTATUS HandlePing(PVOID buf, ULONG inLen, ULONG outLen, ULONG *written)
 
 static NTSTATUS HandleBootstrap(PVOID buf, ULONG inLen, ULONG outLen, ULONG *written)
 {
-    UNREFERENCED_PARAMETER(buf);
     UNREFERENCED_PARAMETER(inLen);
-    UNREFERENCED_PARAMETER(outLen);
     *written = 0;
-    return ChannelBootstrap();
+    if (!buf || outLen < CRYPTO_CHALLENGE_LEN) return STATUS_INVALID_PARAMETER;
+
+    NTSTATUS s = ChannelBootstrap();
+    if (!NT_SUCCESS(s)) return s;
+
+    // the companion forwards this to the backend, which signs it together
+    // with the companion's ephemeral key. that ticket is what KEY_EXCHANGE
+    // requires, so every session needs the backend to take part.
+    UCHAR challenge[CRYPTO_CHALLENGE_LEN];
+    s = CryptoIssueChallenge(challenge);
+    if (!NT_SUCCESS(s)) return s;
+
+    RtlCopyMemory(buf, challenge, sizeof(challenge));
+    *written = sizeof(challenge);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS HandleKeyExchange(PVOID buf, ULONG inLen, ULONG outLen, ULONG *written)
 {
     *written = 0;
-    if (inLen < 32 || outLen < 32 || !buf) return STATUS_INVALID_PARAMETER;
+    if (!buf || inLen < CRYPTO_ECC_PUB_LEN + CRYPTO_ECC_SIG_LEN || outLen < CRYPTO_ECC_PUB_LEN)
+        return STATUS_INVALID_PARAMETER;
 
     HANDLE curPid = PsGetCurrentProcessId();
     ULONG pidU32 = (ULONG)(ULONG_PTR)curPid;
 
-    UCHAR serverPub[32];
-    NTSTATUS s = CryptoHandshake((const UCHAR *)buf, serverPub, pidU32);
+    const UCHAR *clientPub = (const UCHAR *)buf;
+    const UCHAR *ticketSig = clientPub + CRYPTO_ECC_PUB_LEN;
+
+    UCHAR serverPub[CRYPTO_ECC_PUB_LEN];
+    NTSTATUS s = CryptoHandshake(clientPub, ticketSig, serverPub, pidU32);
     if (!NT_SUCCESS(s)) return s;
 
-    RtlCopyMemory(buf, serverPub, 32);
-    *written = 32;
-    InterlockedExchange(&g_Core.SessionActive, 1);
+    RtlCopyMemory(buf, serverPub, sizeof(serverPub));
+    *written = sizeof(serverPub);
     return STATUS_SUCCESS;
 }
 
@@ -430,12 +463,14 @@ static NTSTATUS HandleMux(PVOID buf, ULONG inLen, ULONG outLen, ULONG *written)
     if (hdr.CiphertextLen < 16) return STATUS_INVALID_PARAMETER;
 
     if (!ValidateOpVersion(hdr.Operation, hdr.OperationVersion)) return STATUS_INVALID_PARAMETER;
+    if (hdr.Nonce.Direction != AC_MUX_DIR_REQUEST) return STATUS_INVALID_PARAMETER;
 
     HANDLE curPid = PsGetCurrentProcessId();
     ULONG pidU32 = (ULONG)(ULONG_PTR)curPid;
 
     UCHAR sessionKey[32];
-    NTSTATUS s = CryptoDeriveSessionKey(pidU32, sessionKey);
+    ULONG64 sessionGen = 0;
+    NTSTATUS s = CryptoGetSessionKey(pidU32, sessionKey, &sessionGen);
     if (!NT_SUCCESS(s)) return s;
 
     ULONG ptCap = hdr.CiphertextLen;
@@ -448,9 +483,14 @@ static NTSTATUS HandleMux(PVOID buf, ULONG inLen, ULONG outLen, ULONG *written)
 
     ULONG ptLen = 0;
     s = CryptoOpenRecord(sessionKey,
+                         (const UCHAR *)&hdr.Nonce,
+                         (const UCHAR *)&hdr, AC_MUX_INPUT_AAD_LEN,
                          (const UCHAR *)buf + sizeof(hdr), hdr.CiphertextLen,
-                         hdr.Nonce,
                          plaintext, ptCap, &ptLen);
+
+    // a record is good for one dispatch: the counter has to move forward, and
+    // a stale one reads exactly like a bad tag.
+    if (NT_SUCCESS(s)) s = CryptoSessionAcceptSequence(sessionGen, hdr.Nonce.Sequence);
     if (!NT_SUCCESS(s))
     {
         RtlSecureZeroMemory(plaintext, ptCap);
@@ -476,7 +516,7 @@ static NTSTATUS HandleMux(PVOID buf, ULONG inLen, ULONG outLen, ULONG *written)
     RtlSecureZeroMemory(plaintext, ptCap);
     CoreFree(plaintext, CORE_AC_POOL_TAG_CRYPTO);
 
-    if (outLen < sizeof(AC_MUX_OUTPUT_HEADER))
+    if (outLen < sizeof(AC_MUX_OUTPUT_HEADER) + respPlainLen + 16)
     {
         RtlSecureZeroMemory(respPlain, respPlainCap);
         CoreFree(respPlain, CORE_AC_POOL_TAG_CRYPTO);
@@ -484,45 +524,32 @@ static NTSTATUS HandleMux(PVOID buf, ULONG inLen, ULONG outLen, ULONG *written)
         return CORE_AC_STATUS_BUFFER_TOO_SMALL;
     }
 
+    // the response is sealed even when the body is empty, otherwise Status
+    // would travel unauthenticated. it reuses the request's counter under the
+    // response direction, which also ties it to the request it answers.
     PAC_MUX_OUTPUT_HEADER outHdr = (PAC_MUX_OUTPUT_HEADER)buf;
     RtlZeroMemory(outHdr, sizeof(*outHdr));
     outHdr->Magic = AC_MUX_OUTPUT_MAGIC;
     outHdr->HeaderVersion = AC_MUX_HEADER_VERSION;
     outHdr->Status = (ULONG)opStatus;
+    outHdr->Nonce.Direction = AC_MUX_DIR_RESPONSE;
+    outHdr->Nonce.Sequence = hdr.Nonce.Sequence;
 
-    if (respPlainLen > 0)
-    {
-        ULONG respCtCap = outLen - sizeof(AC_MUX_OUTPUT_HEADER);
-        if (respCtCap < respPlainLen + 16)
-        {
-            RtlSecureZeroMemory(respPlain, respPlainCap);
-            CoreFree(respPlain, CORE_AC_POOL_TAG_CRYPTO);
-            RtlSecureZeroMemory(sessionKey, sizeof(sessionKey));
-            return CORE_AC_STATUS_BUFFER_TOO_SMALL;
-        }
+    PUCHAR respCt = (PUCHAR)buf + sizeof(*outHdr);
+    ULONG respCtCap = outLen - sizeof(*outHdr);
+    ULONG ctWritten = 0;
+    s = CryptoSealRecord(sessionKey,
+                         (const UCHAR *)&outHdr->Nonce,
+                         (const UCHAR *)outHdr, AC_MUX_OUTPUT_AAD_LEN,
+                         respPlain, respPlainLen,
+                         respCt, respCtCap, &ctWritten);
+    RtlSecureZeroMemory(respPlain, respPlainCap);
+    CoreFree(respPlain, CORE_AC_POOL_TAG_CRYPTO);
+    RtlSecureZeroMemory(sessionKey, sizeof(sessionKey));
+    if (!NT_SUCCESS(s)) return s;
 
-        PUCHAR respCt = (PUCHAR)buf + sizeof(*outHdr);
-        ULONG ctWritten = 0;
-        s = CryptoSealRecord(sessionKey,
-                             respPlain, respPlainLen,
-                             respCt, respCtCap, &ctWritten,
-                             outHdr->Nonce);
-        RtlSecureZeroMemory(respPlain, respPlainCap);
-        CoreFree(respPlain, CORE_AC_POOL_TAG_CRYPTO);
-        RtlSecureZeroMemory(sessionKey, sizeof(sessionKey));
-        if (!NT_SUCCESS(s)) return s;
-
-        outHdr->CiphertextLen = ctWritten;
-        *written = sizeof(*outHdr) + ctWritten;
-    }
-    else
-    {
-        RtlSecureZeroMemory(respPlain, respPlainCap);
-        CoreFree(respPlain, CORE_AC_POOL_TAG_CRYPTO);
-        RtlSecureZeroMemory(sessionKey, sizeof(sessionKey));
-        *written = sizeof(*outHdr);
-    }
-
+    outHdr->CiphertextLen = ctWritten;
+    *written = sizeof(*outHdr) + ctWritten;
     return STATUS_SUCCESS;
 }
 

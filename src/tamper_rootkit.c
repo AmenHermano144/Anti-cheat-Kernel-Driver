@@ -5,22 +5,9 @@
 #include "events.h"
 #include "anti_tamper.h"
 
-#define TR_MAX_UNLOADED  50
-
-typedef struct _TR_UNLOADED_DRIVER
-{
-    UNICODE_STRING Name;
-    PVOID          ModuleStart;
-    PVOID          ModuleEnd;
-    ULONG64        UnloadTime;
-} TR_UNLOADED_DRIVER, *PTR_UNLOADED_DRIVER;
-
 static PVOID   g_PiDDBCacheTable = NULL;
 static ULONG   g_PiDDBExpectedCount = 0;
 static ULONG64 g_PiDDBExpectedFnv = 0;
-
-static PVOID   g_MmUnloaded = NULL;
-static ULONG64 g_MmUnloadedExpectedFnv = 0;
 
 static volatile LONG g_Initialized = 0;
 
@@ -103,37 +90,6 @@ static PVOID ResolveModuleBaseAnsi(const CHAR *moduleName)
     return found;
 }
 
-static ULONG64 ComputeMmUnloadedFnv(PVOID table)
-{
-    if (!table) return 0;
-    PTR_UNLOADED_DRIVER arr = *(PTR_UNLOADED_DRIVER *)table;
-    if (!arr) return 0;
-
-    ULONG64 h = 0xCBF29CE484222325ULL;
-    __try
-    {
-        for (ULONG i = 0; i < TR_MAX_UNLOADED; i++)
-        {
-            if (!arr[i].Name.Buffer || arr[i].Name.Length == 0) continue;
-            ULONG len = arr[i].Name.Length;
-            if (len > 512) len = 512;
-            const UCHAR *p = (const UCHAR *)arr[i].Name.Buffer;
-            for (ULONG k = 0; k < len; k++)
-            {
-                h ^= p[k];
-                h *= 0x100000001B3ULL;
-            }
-            h ^= (ULONG64)arr[i].UnloadTime;
-            h *= 0x100000001B3ULL;
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        return 0;
-    }
-    return h;
-}
-
 static VOID ComputePiddbSnapshot(PVOID table, PULONG outCount, PULONG64 outFnv)
 {
     *outCount = 0;
@@ -202,53 +158,12 @@ static PVOID ResolvePiDDBCacheTable(VOID)
     }
 }
 
-static PVOID ResolveMmUnloadedDrivers(VOID)
-{
-    PVOID ntBase = ResolveModuleBaseAnsi("ntoskrnl.exe");
-    if (!ntBase) return NULL;
-
-    ULONG textSize = 0;
-    PVOID text = FindSectionText(ntBase, &textSize);
-    if (!text || textSize == 0) return NULL;
-
-    static const UCHAR pat[] = {
-        0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00,
-        0x48, 0x85, 0xC0,
-        0x74
-    };
-    static const CHAR mask[] = "xxx????xxxx";
-
-    PUCHAR start = (PUCHAR)text;
-    PUCHAR end = start + textSize;
-    PUCHAR cursor = start;
-    while (cursor < end)
-    {
-        PUCHAR hit = (PUCHAR)PatternScan(cursor, (ULONG)(end - cursor), pat, mask);
-        if (!hit) return NULL;
-
-        __try
-        {
-            LONG rip = *(PLONG)(hit + 3);
-            PVOID candidate = (PVOID)(hit + 7 + rip);
-            if (candidate != NULL) return candidate;
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-        }
-
-        cursor = hit + 1;
-    }
-    return NULL;
-}
-
 NTSTATUS TamperRootkitInit(VOID)
 {
     if (InterlockedCompareExchange(&g_Initialized, 1, 0) != 0) return STATUS_SUCCESS;
     g_PiDDBCacheTable = NULL;
-    g_MmUnloaded = NULL;
     g_PiDDBExpectedCount = 0;
     g_PiDDBExpectedFnv = 0;
-    g_MmUnloadedExpectedFnv = 0;
     return STATUS_SUCCESS;
 }
 
@@ -263,7 +178,6 @@ NTSTATUS TamperRootkitSnapshot(VOID)
     if (!InterlockedCompareExchange(&g_Initialized, 0, 0)) return STATUS_DEVICE_NOT_READY;
 
     if (!g_PiDDBCacheTable) g_PiDDBCacheTable = ResolvePiDDBCacheTable();
-    if (!g_MmUnloaded)      g_MmUnloaded = ResolveMmUnloadedDrivers();
 
     if (g_PiDDBCacheTable)
     {
@@ -272,10 +186,6 @@ NTSTATUS TamperRootkitSnapshot(VOID)
         ComputePiddbSnapshot(g_PiDDBCacheTable, &count, &fnv);
         g_PiDDBExpectedCount = count;
         g_PiDDBExpectedFnv = fnv;
-    }
-    if (g_MmUnloaded)
-    {
-        g_MmUnloadedExpectedFnv = ComputeMmUnloadedFnv(g_MmUnloaded);
     }
     return STATUS_SUCCESS;
 }
@@ -307,18 +217,6 @@ NTSTATUS TamperRootkitVerify(VOID)
         {
             g_PiDDBExpectedCount = count;
             g_PiDDBExpectedFnv = fnv;
-        }
-    }
-
-    if (g_MmUnloaded)
-    {
-        ULONG64 fnv = ComputeMmUnloadedFnv(g_MmUnloaded);
-        if (fnv != 0 && fnv != g_MmUnloadedExpectedFnv)
-        {
-            (VOID)EventsReportMmUnloadedTamper((ULONG64)g_MmUnloaded,
-                                               g_MmUnloadedExpectedFnv, fnv);
-            (VOID)EventsReportTamper(AC_TAMPER_REASON_MMUNLOADED, g_MmUnloaded);
-            g_MmUnloadedExpectedFnv = fnv;
         }
     }
     return STATUS_SUCCESS;

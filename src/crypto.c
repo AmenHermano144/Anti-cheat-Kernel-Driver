@@ -1,13 +1,81 @@
 #include "crypto.h"
+#include "backend_pubkey.h"
 #include <bcrypt.h>
+
+#define ECC_COORD_LEN 32
+
+#pragma pack(push, 1)
+typedef struct _CRYPTO_ECC_PUB_BLOB
+{
+    BCRYPT_ECCKEY_BLOB Header;
+    UCHAR              Xy[CRYPTO_ECC_PUB_LEN];
+} CRYPTO_ECC_PUB_BLOB;
+
+typedef struct _CRYPTO_TICKET_MSG
+{
+    UCHAR Label[12];
+    UCHAR Challenge[CRYPTO_CHALLENGE_LEN];
+    UCHAR ClientPub[CRYPTO_ECC_PUB_LEN];
+} CRYPTO_TICKET_MSG;
+
+typedef struct _CRYPTO_KDF_TAIL
+{
+    UCHAR ClientPub[CRYPTO_ECC_PUB_LEN];
+    UCHAR ServerPub[CRYPTO_ECC_PUB_LEN];
+    ULONG Pid;
+} CRYPTO_KDF_TAIL;
+#pragma pack(pop)
+
+typedef struct _CRYPTO_SESSION
+{
+    KSPIN_LOCK Lock;
+    BOOLEAN    ChallengeValid;
+    UCHAR      Challenge[CRYPTO_CHALLENGE_LEN];
+    BOOLEAN    Active;
+    ULONG      Pid;
+    ULONG64    Generation;
+    ULONG64    LastRequestSeq;
+    UCHAR      Key[32];
+    UCHAR      Binding[CRYPTO_BINDING_LEN];
+} CRYPTO_SESSION;
+
+static const UCHAR g_TicketLabel[12]  = { 'c','o','r','e','a','c','-','k','x','-','v','1' };
+static UCHAR       g_SessionLabel[]   = "coreac-session-v1";
 
 static BCRYPT_ALG_HANDLE g_HashAlg = NULL;
 static BCRYPT_ALG_HANDLE g_AesAlg = NULL;
 static BCRYPT_ALG_HANDLE g_EcdhAlg = NULL;
+static BCRYPT_ALG_HANDLE g_EcdsaAlg = NULL;
 static BCRYPT_ALG_HANDLE g_RngAlg = NULL;
-static BCRYPT_KEY_HANDLE g_EcdhKeyPair = NULL;
+static BCRYPT_KEY_HANDLE g_BackendKey = NULL;
 
-static NTSTATUS GenerateEcdhKeyPair(VOID);
+// zero is a valid unlocked spinlock, and the ioctl surface can reach the
+// session before CryptoInit has run, so the lock is never re-initialized.
+static CRYPTO_SESSION g_Session;
+
+static NTSTATUS ImportEccPublic(BCRYPT_ALG_HANDLE alg, ULONG magic,
+                                const UCHAR xy[CRYPTO_ECC_PUB_LEN], BCRYPT_KEY_HANDLE *outKey)
+{
+    CRYPTO_ECC_PUB_BLOB blob;
+    blob.Header.dwMagic = magic;
+    blob.Header.cbKey = ECC_COORD_LEN;
+    RtlCopyMemory(blob.Xy, xy, sizeof(blob.Xy));
+
+    return BCryptImportKeyPair(alg, NULL, BCRYPT_ECCPUBLIC_BLOB, outKey,
+                               (PUCHAR)&blob, sizeof(blob), 0);
+}
+
+static VOID SessionClearLocked(VOID)
+{
+    InterlockedExchange(&g_Core.SessionActive, 0);
+    g_Core.SessionPid = 0;
+    g_Session.Active = FALSE;
+    g_Session.Pid = 0;
+    g_Session.Generation++;
+    g_Session.LastRequestSeq = 0;
+    RtlSecureZeroMemory(g_Session.Key, sizeof(g_Session.Key));
+    RtlSecureZeroMemory(g_Session.Binding, sizeof(g_Session.Binding));
+}
 
 NTSTATUS CryptoInit(VOID)
 {
@@ -30,7 +98,10 @@ NTSTATUS CryptoInit(VOID)
     s = BCryptOpenAlgorithmProvider(&g_RngAlg, BCRYPT_RNG_ALGORITHM, NULL, 0);
     if (!NT_SUCCESS(s)) goto fail;
 
-    s = GenerateEcdhKeyPair();
+    s = BCryptOpenAlgorithmProvider(&g_EcdsaAlg, BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0);
+    if (!NT_SUCCESS(s)) goto fail;
+
+    s = ImportEccPublic(g_EcdsaAlg, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, g_BackendPubKey, &g_BackendKey);
     if (!NT_SUCCESS(s)) goto fail;
 
     return STATUS_SUCCESS;
@@ -42,10 +113,18 @@ fail:
 
 VOID CryptoShutdown(VOID)
 {
-    if (g_EcdhKeyPair) { BCryptDestroyKey(g_EcdhKeyPair); g_EcdhKeyPair = NULL; }
+    KIRQL irql;
+    KeAcquireSpinLock(&g_Session.Lock, &irql);
+    SessionClearLocked();
+    g_Session.ChallengeValid = FALSE;
+    RtlSecureZeroMemory(g_Session.Challenge, sizeof(g_Session.Challenge));
+    KeReleaseSpinLock(&g_Session.Lock, irql);
+
+    if (g_BackendKey)  { BCryptDestroyKey(g_BackendKey); g_BackendKey = NULL; }
     if (g_HashAlg)     { BCryptCloseAlgorithmProvider(g_HashAlg, 0); g_HashAlg = NULL; }
     if (g_AesAlg)      { BCryptCloseAlgorithmProvider(g_AesAlg, 0); g_AesAlg = NULL; }
     if (g_EcdhAlg)     { BCryptCloseAlgorithmProvider(g_EcdhAlg, 0); g_EcdhAlg = NULL; }
+    if (g_EcdsaAlg)    { BCryptCloseAlgorithmProvider(g_EcdsaAlg, 0); g_EcdsaAlg = NULL; }
     if (g_RngAlg)      { BCryptCloseAlgorithmProvider(g_RngAlg, 0); g_RngAlg = NULL; }
 }
 
@@ -119,68 +198,242 @@ NTSTATUS CryptoSha256File(const UNICODE_STRING *filePath, UCHAR outDigest[32])
     return s;
 }
 
-static NTSTATUS GenerateEcdhKeyPair(VOID)
+NTSTATUS CryptoVerifyBackendSignature(const VOID *msg, ULONG len,
+                                      const UCHAR sig[CRYPTO_ECC_SIG_LEN])
 {
-    if (g_EcdhKeyPair) return STATUS_SUCCESS;
-    return BCryptGenerateKeyPair(g_EcdhAlg, &g_EcdhKeyPair, 256, 0);
-}
+    if (!msg || len == 0 || !sig) return STATUS_INVALID_PARAMETER;
+    if (!g_BackendKey) return STATUS_INVALID_DEVICE_STATE;
 
-NTSTATUS CryptoHandshake(const UCHAR clientPub[32],
-                        UCHAR outServerPub[32],
-                        ULONG clientPid)
-{
-    if (!clientPub || !outServerPub) return STATUS_INVALID_PARAMETER;
-    if (!g_EcdhAlg || !g_EcdhKeyPair) return STATUS_INVALID_DEVICE_STATE;
-
-    NTSTATUS s = BCryptFinalizeKeyPair(g_EcdhKeyPair, 0);
-    if (!NT_SUCCESS(s) && s != STATUS_INVALID_DEVICE_STATE) return s;
-
-    s = CryptoRandomBytes(outServerPub, 32);
+    UCHAR digest[32];
+    NTSTATUS s = CryptoSha256(msg, len, digest);
     if (!NT_SUCCESS(s)) return s;
 
-    RtlCopyMemory(g_Core.HandshakeClientPub, clientPub, 32);
-    RtlCopyMemory(g_Core.HandshakeServerPub, outServerPub, 32);
-    g_Core.SessionPid = clientPid;
+    return BCryptVerifySignature(g_BackendKey, NULL, digest, sizeof(digest),
+                                 (PUCHAR)sig, CRYPTO_ECC_SIG_LEN, 0);
+}
+
+NTSTATUS CryptoIssueChallenge(UCHAR outChallenge[CRYPTO_CHALLENGE_LEN])
+{
+    if (!outChallenge) return STATUS_INVALID_PARAMETER;
+
+    UCHAR fresh[CRYPTO_CHALLENGE_LEN];
+    NTSTATUS s = CryptoRandomBytes(fresh, sizeof(fresh));
+    if (!NT_SUCCESS(s)) return s;
+
+    KIRQL irql;
+    KeAcquireSpinLock(&g_Session.Lock, &irql);
+    RtlCopyMemory(g_Session.Challenge, fresh, sizeof(fresh));
+    g_Session.ChallengeValid = TRUE;
+    KeReleaseSpinLock(&g_Session.Lock, irql);
+
+    RtlCopyMemory(outChallenge, fresh, sizeof(fresh));
     return STATUS_SUCCESS;
 }
 
-NTSTATUS CryptoDeriveSessionKey(ULONG pid, UCHAR outKey[32])
+static NTSTATUS DeriveSessionKey(BCRYPT_SECRET_HANDLE secret, const CRYPTO_KDF_TAIL *tail, UCHAR outKey[32])
 {
-    if (!outKey) return STATUS_INVALID_PARAMETER;
-    if (!InterlockedCompareExchange(&g_Core.SessionActive, 0, 0))
-        return CORE_AC_STATUS_NO_SESSION;
+    // K = SHA-256(label || Z || clientPub || serverPub || pid)
+    BCryptBuffer params[3];
+    params[0].BufferType = KDF_HASH_ALGORITHM;
+    params[0].cbBuffer   = sizeof(BCRYPT_SHA256_ALGORITHM);
+    params[0].pvBuffer   = (PVOID)BCRYPT_SHA256_ALGORITHM;
+    params[1].BufferType = KDF_SECRET_PREPEND;
+    params[1].cbBuffer   = sizeof(g_SessionLabel) - 1;
+    params[1].pvBuffer   = g_SessionLabel;
+    params[2].BufferType = KDF_SECRET_APPEND;
+    params[2].cbBuffer   = sizeof(*tail);
+    params[2].pvBuffer   = (PVOID)tail;
 
-    UCHAR mix[68];
-    RtlCopyMemory(mix, g_Core.HandshakeClientPub, 32);
-    RtlCopyMemory(mix + 32, g_Core.HandshakeServerPub, 32);
-    RtlCopyMemory(mix + 64, &pid, sizeof(pid));
+    BCryptBufferDesc desc;
+    desc.ulVersion = BCRYPTBUFFER_VERSION;
+    desc.cBuffers  = ARRAYSIZE(params);
+    desc.pBuffers  = params;
 
-    NTSTATUS s = CryptoSha256(mix, sizeof(mix), outKey);
-    RtlSecureZeroMemory(mix, sizeof(mix));
+    ULONG produced = 0;
+    NTSTATUS s = BCryptDeriveKey(secret, BCRYPT_KDF_HASH, &desc, outKey, 32, &produced, 0);
+    if (NT_SUCCESS(s) && produced != 32) s = STATUS_INTERNAL_ERROR;
     return s;
 }
 
-NTSTATUS CryptoSealRecord(const UCHAR sessionKey[32],
-                          const UCHAR *plaintext, ULONG ptLen,
-                          UCHAR *ciphertext, ULONG ctCap, PULONG ctWritten,
-                          UCHAR nonceOut[12])
+NTSTATUS CryptoHandshake(const UCHAR clientPub[CRYPTO_ECC_PUB_LEN],
+                         const UCHAR ticketSig[CRYPTO_ECC_SIG_LEN],
+                         UCHAR outServerPub[CRYPTO_ECC_PUB_LEN],
+                         ULONG clientPid)
 {
-    if (!sessionKey || !plaintext || !ciphertext || !ctWritten || !nonceOut) return STATUS_INVALID_PARAMETER;
+    if (!clientPub || !ticketSig || !outServerPub) return STATUS_INVALID_PARAMETER;
+    if (!g_EcdhAlg || !g_BackendKey) return STATUS_INVALID_DEVICE_STATE;
+
+    CRYPTO_TICKET_MSG ticket;
+    RtlCopyMemory(ticket.Label, g_TicketLabel, sizeof(ticket.Label));
+    RtlCopyMemory(ticket.ClientPub, clientPub, sizeof(ticket.ClientPub));
+
+    // the challenge is single use whether or not the ticket checks out, so a
+    // caller cannot grind signatures against one value.
+    KIRQL irql;
+    KeAcquireSpinLock(&g_Session.Lock, &irql);
+    BOOLEAN haveChallenge = g_Session.ChallengeValid;
+    RtlCopyMemory(ticket.Challenge, g_Session.Challenge, sizeof(ticket.Challenge));
+    g_Session.ChallengeValid = FALSE;
+    RtlSecureZeroMemory(g_Session.Challenge, sizeof(g_Session.Challenge));
+    KeReleaseSpinLock(&g_Session.Lock, irql);
+
+    if (!haveChallenge) return CORE_AC_STATUS_BAD_HANDSHAKE;
+
+    NTSTATUS s = CryptoVerifyBackendSignature(&ticket, sizeof(ticket), ticketSig);
+    if (!NT_SUCCESS(s)) return CORE_AC_STATUS_BAD_HANDSHAKE;
+
+    BCRYPT_KEY_HANDLE    peer = NULL;
+    BCRYPT_KEY_HANDLE    ephemeral = NULL;
+    BCRYPT_SECRET_HANDLE secret = NULL;
+    CRYPTO_ECC_PUB_BLOB  serverBlob;
+    CRYPTO_KDF_TAIL      tail;
+    UCHAR                key[32];
+    UCHAR                binding[CRYPTO_BINDING_LEN];
+    ULONG                exported = 0;
+
+    // the import also rejects points that are not on the curve
+    s = ImportEccPublic(g_EcdhAlg, BCRYPT_ECDH_PUBLIC_P256_MAGIC, clientPub, &peer);
+    if (!NT_SUCCESS(s)) { s = CORE_AC_STATUS_BAD_HANDSHAKE; goto done; }
+
+    s = BCryptGenerateKeyPair(g_EcdhAlg, &ephemeral, 256, 0);
+    if (!NT_SUCCESS(s)) goto done;
+
+    s = BCryptFinalizeKeyPair(ephemeral, 0);
+    if (!NT_SUCCESS(s)) goto done;
+
+    s = BCryptExportKey(ephemeral, NULL, BCRYPT_ECCPUBLIC_BLOB,
+                        (PUCHAR)&serverBlob, sizeof(serverBlob), &exported, 0);
+    if (!NT_SUCCESS(s)) goto done;
+    if (exported != sizeof(serverBlob)) { s = STATUS_INTERNAL_ERROR; goto done; }
+
+    s = BCryptSecretAgreement(ephemeral, peer, &secret, 0);
+    if (!NT_SUCCESS(s)) goto done;
+
+    RtlCopyMemory(tail.ClientPub, clientPub, sizeof(tail.ClientPub));
+    RtlCopyMemory(tail.ServerPub, serverBlob.Xy, sizeof(tail.ServerPub));
+    tail.Pid = clientPid;
+
+    s = DeriveSessionKey(secret, &tail, key);
+    if (!NT_SUCCESS(s)) goto done;
+
+    s = CryptoSha256(&tail, FIELD_OFFSET(CRYPTO_KDF_TAIL, Pid), binding);
+    if (!NT_SUCCESS(s)) goto done;
+
+    KeAcquireSpinLock(&g_Session.Lock, &irql);
+    RtlCopyMemory(g_Session.Key, key, sizeof(key));
+    RtlCopyMemory(g_Session.Binding, binding, sizeof(binding));
+    g_Session.Pid = clientPid;
+    g_Session.Generation++;
+    g_Session.LastRequestSeq = 0;
+    g_Session.Active = TRUE;
+    g_Core.SessionPid = clientPid;
+    InterlockedExchange(&g_Core.SessionActive, 1);
+    KeReleaseSpinLock(&g_Session.Lock, irql);
+
+    RtlCopyMemory(outServerPub, serverBlob.Xy, CRYPTO_ECC_PUB_LEN);
+
+done:
+    RtlSecureZeroMemory(key, sizeof(key));
+    if (secret)    BCryptDestroySecret(secret);
+    if (ephemeral) BCryptDestroyKey(ephemeral);
+    if (peer)      BCryptDestroyKey(peer);
+    return s;
+}
+
+NTSTATUS CryptoGetSessionKey(ULONG pid, UCHAR outKey[32], PULONG64 outGeneration)
+{
+    if (!outKey || !outGeneration) return STATUS_INVALID_PARAMETER;
+
+    NTSTATUS s = STATUS_SUCCESS;
+    KIRQL irql;
+    KeAcquireSpinLock(&g_Session.Lock, &irql);
+
+    if (!g_Session.Active)
+    {
+        s = CORE_AC_STATUS_NO_SESSION;
+    }
+    else if (g_Session.Pid != pid)
+    {
+        // same status a forged record gets, so a foreign caller learns nothing
+        // about whose session this is.
+        s = STATUS_AUTH_TAG_MISMATCH;
+    }
+    else
+    {
+        RtlCopyMemory(outKey, g_Session.Key, sizeof(g_Session.Key));
+        *outGeneration = g_Session.Generation;
+    }
+
+    KeReleaseSpinLock(&g_Session.Lock, irql);
+    return s;
+}
+
+// call only after the record authenticated, so a forged counter cannot move
+// the window. the generation pins the check to the session the key came from:
+// a handshake that lands mid-dispatch must not have its counter advanced by a
+// record sealed under the previous key.
+NTSTATUS CryptoSessionAcceptSequence(ULONG64 generation, ULONG64 sequence)
+{
+    NTSTATUS s = STATUS_AUTH_TAG_MISMATCH;
+    KIRQL irql;
+    KeAcquireSpinLock(&g_Session.Lock, &irql);
+    if (g_Session.Active && g_Session.Generation == generation && sequence > g_Session.LastRequestSeq)
+    {
+        g_Session.LastRequestSeq = sequence;
+        s = STATUS_SUCCESS;
+    }
+    KeReleaseSpinLock(&g_Session.Lock, irql);
+    return s;
+}
+
+NTSTATUS CryptoGetSessionBinding(UCHAR outBinding[CRYPTO_BINDING_LEN])
+{
+    if (!outBinding) return STATUS_INVALID_PARAMETER;
+
+    NTSTATUS s = CORE_AC_STATUS_NO_SESSION;
+    KIRQL irql;
+    KeAcquireSpinLock(&g_Session.Lock, &irql);
+    if (g_Session.Active)
+    {
+        RtlCopyMemory(outBinding, g_Session.Binding, sizeof(g_Session.Binding));
+        s = STATUS_SUCCESS;
+    }
+    KeReleaseSpinLock(&g_Session.Lock, irql);
+    return s;
+}
+
+VOID CryptoSessionEndForPid(ULONG pid)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_Session.Lock, &irql);
+    if (g_Session.Active && g_Session.Pid == pid) SessionClearLocked();
+    KeReleaseSpinLock(&g_Session.Lock, irql);
+}
+
+// the nonce is the caller's to pick and must never repeat under one key. the
+// mux builds it from a direction word and the request counter.
+NTSTATUS CryptoSealRecord(const UCHAR sessionKey[32],
+                          const UCHAR nonce[12],
+                          const UCHAR *aad, ULONG aadLen,
+                          const UCHAR *plaintext, ULONG ptLen,
+                          UCHAR *ciphertext, ULONG ctCap, PULONG ctWritten)
+{
+    if (!sessionKey || !nonce || !ciphertext || !ctWritten) return STATUS_INVALID_PARAMETER;
+    if (ptLen && !plaintext) return STATUS_INVALID_PARAMETER;
     *ctWritten = 0;
     if (ctCap < ptLen + 16) return CORE_AC_STATUS_BUFFER_TOO_SMALL;
 
-    NTSTATUS s = CryptoRandomBytes(nonceOut, 12);
-    if (!NT_SUCCESS(s)) return s;
-
     BCRYPT_KEY_HANDLE key = NULL;
-    s = BCryptGenerateSymmetricKey(g_AesAlg, &key, NULL, 0,
-                                   (PUCHAR)sessionKey, 32, 0);
+    NTSTATUS s = BCryptGenerateSymmetricKey(g_AesAlg, &key, NULL, 0,
+                                            (PUCHAR)sessionKey, 32, 0);
     if (!NT_SUCCESS(s)) return s;
 
     BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
     BCRYPT_INIT_AUTH_MODE_INFO(info);
-    info.pbNonce = nonceOut;
+    info.pbNonce = (PUCHAR)nonce;
     info.cbNonce = 12;
+    info.pbAuthData = (PUCHAR)aad;
+    info.cbAuthData = aadLen;
     UCHAR tag[16];
     info.pbTag = tag;
     info.cbTag = sizeof(tag);
@@ -201,11 +454,12 @@ NTSTATUS CryptoSealRecord(const UCHAR sessionKey[32],
 }
 
 NTSTATUS CryptoOpenRecord(const UCHAR sessionKey[32],
+                          const UCHAR nonce[12],
+                          const UCHAR *aad, ULONG aadLen,
                           const UCHAR *ciphertext, ULONG ctLen,
-                          const UCHAR nonceIn[12],
                           UCHAR *plaintext, ULONG ptCap, PULONG ptWritten)
 {
-    if (!sessionKey || !ciphertext || !plaintext || !ptWritten || !nonceIn || ctLen < 16) return STATUS_INVALID_PARAMETER;
+    if (!sessionKey || !ciphertext || !plaintext || !ptWritten || !nonce || ctLen < 16) return STATUS_INVALID_PARAMETER;
     *ptWritten = 0;
 
     ULONG dataLen = ctLen - 16;
@@ -218,8 +472,10 @@ NTSTATUS CryptoOpenRecord(const UCHAR sessionKey[32],
 
     BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
     BCRYPT_INIT_AUTH_MODE_INFO(info);
-    info.pbNonce = (PUCHAR)nonceIn;
+    info.pbNonce = (PUCHAR)nonce;
     info.cbNonce = 12;
+    info.pbAuthData = (PUCHAR)aad;
+    info.cbAuthData = aadLen;
     info.pbTag = (PUCHAR)(ciphertext + dataLen);
     info.cbTag = 16;
 

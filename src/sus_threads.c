@@ -8,7 +8,7 @@
 #include "wire_records.h"
 
 #define ST_TRACK_SLOTS          256
-#define ST_MOD_RANGES_MAX       128
+#define ST_MOD_RANGES_MAX       1024
 #define ST_STUCK_STREAK_THRESH  3
 
 typedef struct _ST_TID_SLOT
@@ -27,8 +27,9 @@ typedef struct _ST_MOD_RANGE
 
 typedef struct _ST_MOD_CTX
 {
-    ST_MOD_RANGE Ranges[ST_MOD_RANGES_MAX];
-    ULONG        Count;
+    PST_MOD_RANGE Ranges;
+    ULONG         Count;
+    BOOLEAN       Truncated;
 } ST_MOD_CTX, *PST_MOD_CTX;
 
 static ST_TID_SLOT      g_Slots[ST_TRACK_SLOTS];
@@ -69,8 +70,13 @@ VOID SusThreadsClearFlag(VOID)
 static BOOLEAN ModIterCb(PUSERMOD_ITER_CB_CTX ctx, PVOID userCtx)
 {
     PST_MOD_CTX m = (PST_MOD_CTX)userCtx;
-    if (!m || m->Count >= ST_MOD_RANGES_MAX) return FALSE;
+    if (!m) return FALSE;
     if (!ctx->OpaqueBase || ctx->Size == 0) return TRUE;
+    if (m->Count >= ST_MOD_RANGES_MAX)
+    {
+        m->Truncated = TRUE;
+        return FALSE;
+    }
 
     m->Ranges[m->Count].Base = (ULONG_PTR)ctx->OpaqueBase;
     m->Ranges[m->Count].End  = (ULONG_PTR)ctx->OpaqueBase + ctx->Size;
@@ -196,8 +202,17 @@ static VOID EvaluateProcess(PCORE_SYSTEM_PROCESS_INFORMATION proc, ULONG tick)
     if (!GameIntegrityIsProtectedPid(pid)) return;
 
     ST_MOD_CTX mods;
-    mods.Count = 0;
-    (VOID)UsermodWalkProcessModules(pid, ModIterCb, &mods);
+    RtlZeroMemory(&mods, sizeof(mods));
+    BOOLEAN modsUsable = FALSE;
+
+    mods.Ranges = (PST_MOD_RANGE)CoreAlloc(sizeof(ST_MOD_RANGE) * ST_MOD_RANGES_MAX, CORE_AC_POOL_TAG_SCAN);
+    if (mods.Ranges)
+    {
+        // a partial list would flag every thread that starts in a module we
+        // never reached, so the unbacked check only runs on a complete walk.
+        NTSTATUS ws = UsermodWalkProcessModules(pid, ModIterCb, &mods);
+        modsUsable = NT_SUCCESS(ws) && !mods.Truncated && mods.Count > 0;
+    }
 
     PEPROCESS peproc = NULL;
     (VOID)PsLookupProcessByProcessId(pid, &peproc);
@@ -229,7 +244,7 @@ static VOID EvaluateProcess(PCORE_SYSTEM_PROCESS_INFORMATION proc, ULONG tick)
             if (streak >= ST_STUCK_STREAK_THRESH) flags |= ST_FLAG_STUCK_SUSPENDED;
         }
 
-        if (mods.Count > 0)
+        if (modsUsable)
         {
             ULONG_PTR check = (ULONG_PTR)(win32StartAddr ? win32StartAddr : startAddr);
             if (check != 0 && !AddressBackedByModule(&mods, check))
@@ -266,6 +281,7 @@ static VOID EvaluateProcess(PCORE_SYSTEM_PROCESS_INFORMATION proc, ULONG tick)
     }
 
     if (peproc) ObDereferenceObject(peproc);
+    CoreFree(mods.Ranges, CORE_AC_POOL_TAG_SCAN);
 }
 
 NTSTATUS SusThreadsVerify(VOID)

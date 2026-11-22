@@ -1,13 +1,24 @@
 #include "handler_gate.h"
+#include "crypto.h"
 
 typedef struct _AC_GATE_STATE
 {
     KSPIN_LOCK  Lock;
     UCHAR       Flags[AC_GATE_FLAG_BYTES];
     ULONG       Epoch;
-    ULONG64     LastCookie;
     volatile LONG Ready;
 } AC_GATE_STATE, *PAC_GATE_STATE;
+
+#pragma pack(push, 1)
+typedef struct _AC_GATE_SIGNED_MSG
+{
+    UCHAR Label[14];
+    UCHAR Binding[CRYPTO_BINDING_LEN];
+    UCHAR Body[FIELD_OFFSET(AC_GATE_PUSH, Signature)];
+} AC_GATE_SIGNED_MSG;
+#pragma pack(pop)
+
+static const UCHAR g_GateLabel[14] = { 'c','o','r','e','a','c','-','g','a','t','e','-','v','1' };
 
 static AC_GATE_STATE g_Gate;
 
@@ -33,6 +44,10 @@ VOID HandlerGateShutdown(VOID)
 
 BOOLEAN HandlerGateAllowed(AC_HANDLER_ID id)
 {
+    // the gate tunes noisy modules, it is not an off switch: these two are how
+    // the backend knows the driver is still alive and unpatched.
+    if (id == AC_H_TAMPER || id == AC_H_HEARTBEAT) return TRUE;
+
     if (!InterlockedCompareExchange(&g_Gate.Ready, 0, 0)) return TRUE;
     if ((ULONG)id >= AC_HANDLER_COUNT) return TRUE;
 
@@ -46,18 +61,19 @@ ULONG HandlerGateEpoch(VOID)
     return (ULONG)InterlockedCompareExchange((volatile LONG *)&g_Gate.Epoch, 0, 0);
 }
 
-static ULONG64 HandlerGateExpectedCookie(const AC_GATE_PUSH *p)
+// the push has to be signed by the backend over the current session binding,
+// so holding a session is not enough to change the gate and a push captured
+// in one session is dead in the next.
+static NTSTATUS HandlerGateVerifyPush(const AC_GATE_PUSH *p)
 {
-    ULONG64 h = 0xCBF29CE484222325ULL;
-    const UCHAR *s = (const UCHAR *)p;
-    SIZE_T n = FIELD_OFFSET(AC_GATE_PUSH, ValidationCookie);
-    for (SIZE_T i = 0; i < n; i++)
-    {
-        h ^= s[i];
-        h *= 0x100000001B3ULL;
-    }
-    h ^= (ULONG64)p->Magic * 0x9E3779B185EBCA87ULL;
-    return h;
+    AC_GATE_SIGNED_MSG msg;
+    RtlCopyMemory(msg.Label, g_GateLabel, sizeof(msg.Label));
+
+    NTSTATUS s = CryptoGetSessionBinding(msg.Binding);
+    if (!NT_SUCCESS(s)) return s;
+
+    RtlCopyMemory(msg.Body, p, sizeof(msg.Body));
+    return CryptoVerifyBackendSignature(&msg, sizeof(msg), p->Signature);
 }
 
 NTSTATUS HandlerGateApply(const UCHAR *blob, ULONG len)
@@ -68,9 +84,7 @@ NTSTATUS HandlerGateApply(const UCHAR *blob, ULONG len)
     RtlCopyMemory(&push, blob, sizeof(push));
 
     if (push.Magic != AC_GATE_PUSH_MAGIC) return STATUS_INVALID_PARAMETER;
-
-    ULONG64 expected = HandlerGateExpectedCookie(&push);
-    if (expected != push.ValidationCookie) return STATUS_INVALID_PARAMETER;
+    if (!NT_SUCCESS(HandlerGateVerifyPush(&push))) return STATUS_INVALID_PARAMETER;
 
     KIRQL irql;
     KeAcquireSpinLock(&g_Gate.Lock, &irql);
@@ -83,7 +97,6 @@ NTSTATUS HandlerGateApply(const UCHAR *blob, ULONG len)
 
     RtlCopyMemory(g_Gate.Flags, push.Flags, AC_GATE_FLAG_BYTES);
     g_Gate.Epoch = push.Epoch;
-    g_Gate.LastCookie = push.ValidationCookie;
 
     KeReleaseSpinLock(&g_Gate.Lock, irql);
     return STATUS_SUCCESS;

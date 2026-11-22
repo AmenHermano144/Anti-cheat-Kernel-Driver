@@ -389,6 +389,7 @@ static VOID CoreCreateProcessNotify(PEPROCESS Process, HANDLE ProcessId, PPS_CRE
         (VOID)Pml4UnregisterGameProcessByPid(ProcessId);
         (VOID)GameIntegrityOnProcessExit(ProcessId);
         OverlayDetectOnProcessExit(ProcessId);
+        CryptoSessionEndForPid((ULONG)(ULONG_PTR)ProcessId);
         (VOID)EventsReportProcessExit(ProcessId);
     }
 }
