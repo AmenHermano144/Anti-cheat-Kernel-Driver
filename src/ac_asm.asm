@@ -5,30 +5,42 @@
 ; windows x64 abi - args in rcx, rdx, r8, r9; return in rax.
 
 EXTERN g_AcImports:BYTE
+EXTERN g_AcImportSecret:QWORD
 
 .CODE
 
 ; ULONG64 AcResolveImportA(ULONG idx)
-;   resolver tail, in asm so the xor-decode sequence lives in .text instead
-;   of being inlined into every caller's own function body. shape:
+;   rcx = idx, returns the decoded api pointer in rax.
 ;
-;     mov  rax, qword ptr [table + idx*24 + 0]   ; encoded ptr
-;     xor  rax, qword ptr [table + idx*24 + 8]   ; per-descriptor key
-;     ret
+;   row = &g_AcImports[idx]                (24-byte stride: idx*3*8)
+;   key = splitmix64(row.salt ^ secret ^ row)
+;   ret = row.encoded ^ key
 ;
-;   rcx = idx
-;   returns the decoded api pointer in rax.
-;
-;   row stride is 24 bytes (3 qwords). we reach it with
-;   lea r11, [rcx + rcx*2]  ; r11 = idx * 3
-;   so the final mov can address [r10 + r11*8], no imul needed, and the
-;   generated code stays branch-free.
+;   the key never exists in memory, only in rax for a few instructions.
+;   ImportRowKey() in imports_hash.c is the c mirror used at install time.
 PUBLIC AcResolveImportA
 AcResolveImportA PROC
+    mov     ecx, ecx                    ; idx is a ULONG, upper half of rcx is undefined
     lea     r10, [g_AcImports]
     lea     r11, [rcx + rcx*2]
-    mov     rax, qword ptr [r10 + r11*8 + 0]
-    xor     rax, qword ptr [r10 + r11*8 + 8]
+    lea     r10, [r10 + r11*8]
+    mov     rax, qword ptr [r10 + 8]
+    xor     rax, qword ptr [g_AcImportSecret]
+    xor     rax, r10
+    mov     r11, rax
+    shr     r11, 30
+    xor     rax, r11
+    mov     r11, 0bf58476d1ce4e5b9h
+    imul    rax, r11
+    mov     r11, rax
+    shr     r11, 27
+    xor     rax, r11
+    mov     r11, 094d049bb133111ebh
+    imul    rax, r11
+    mov     r11, rax
+    shr     r11, 31
+    xor     rax, r11
+    xor     rax, qword ptr [r10]
     ret
 AcResolveImportA ENDP
 
@@ -149,5 +161,69 @@ done:
     pop     rbx
     ret
 AcCpuidTimed ENDP
+
+; VOID AcTfCpuidProbe(VOID)
+;   arms EFLAGS.TF and runs cpuid. on bare metal, and under a hypervisor that
+;   emulates the exit correctly, the single-step #DB lands exactly on
+;   AcTfCpuidExpected. a vmm that forgets to fold the pending debug
+;   exception back in after emulating cpuid either drops the trap (it shows
+;   up one instruction late, on AcTfCpuidLate) or delivers it on the wrong
+;   rip. the caller wraps this in __try with a filter that records the
+;   ExceptionAddress, clears TF in the context and resumes.
+;
+;   FRAME + .pushreg so RtlDispatchException can walk out of here: cpuid
+;   clobbers rbx, so this is not a leaf. the pushfq/popfq pairs are
+;   balanced at every instruction boundary a trap can land on.
+PUBLIC AcTfCpuidProbe
+PUBLIC AcTfCpuidExpected
+PUBLIC AcTfCpuidLate
+AcTfCpuidProbe PROC FRAME
+    push    rbx
+    .pushreg rbx
+    .endprolog
+    xor     eax, eax
+    xor     ecx, ecx
+    pushfq
+    or      qword ptr [rsp], 100h
+    popfq
+    cpuid
+AcTfCpuidExpected LABEL BYTE
+    nop
+AcTfCpuidLate LABEL BYTE
+    nop
+    nop
+    pushfq
+    and     qword ptr [rsp], -101h
+    popfq
+    pop     rbx
+    ret
+AcTfCpuidProbe ENDP
+
+; ULONG64 AcCr3ReloadTimed(VOID)
+;   tsc delta of a same-value cr3 reload with interrupts masked. windows'
+;   own hypervisor runs with ept and never intercepts cr3 loads, so on a
+;   clean box this is a tlb flush and nothing more. a vmm that turns on
+;   cr3-load exiting (common for per-process tracking in cheat hypervisors)
+;   pays a full vm round trip here, which puts it in cpuid territory.
+;   bit 63 always reads back as 0, so the write flushes the current pcid.
+PUBLIC AcCr3ReloadTimed
+AcCr3ReloadTimed PROC
+    pushfq
+    cli
+    lfence
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     r8, rax
+    mov     rcx, cr3
+    mov     cr3, rcx
+    lfence
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    sub     rax, r8
+    popfq
+    ret
+AcCr3ReloadTimed ENDP
 
 END

@@ -27,6 +27,9 @@
 #define SB_FLAG_OS_CLAIMS_NO_HARDWARE   0x00004000
 #define SB_FLAG_BOOT_AUTHORITY_ZERO     0x00008000
 #define SB_FLAG_SUSPICIOUS              0x00010000
+#define SB_FLAG_KUSER_ENABLED           0x00020000
+#define SB_FLAG_KUSER_DISAGREE          0x00040000
+#define SB_FLAG_POLICY_READABLE         0x00080000
 
 typedef struct _SECUREBOOT_ATTEST_REPORT
 {
@@ -45,11 +48,16 @@ typedef struct _SECUREBOOT_ATTEST_REPORT
     UCHAR   Pcr14Valid;
     UCHAR   Pcr7AllZero;
     UCHAR   Pcr7Drift;
-    UCHAR   Reserved[3];
+    UCHAR   KuserEnabled;
+    UCHAR   PolicyReadable;
+    UCHAR   Reserved;
     UCHAR   Pcr0Sha256[32];
     UCHAR   Pcr7Sha256[32];
     UCHAR   Pcr14Sha256[32];
     UCHAR   Pcr7Baseline[32];
+    ULONG   PolicyVersion;
+    ULONG   PolicyOptions;
+    GUID    PolicyPublisher;
 } SECUREBOOT_ATTEST_REPORT, *PSECUREBOOT_ATTEST_REPORT;
 
 NTSTATUS SecureBootAttestInit(VOID);

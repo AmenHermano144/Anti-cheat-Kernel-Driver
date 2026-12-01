@@ -36,6 +36,10 @@
 #include "ssdt_integrity.h"
 #include "dxgk_guard.h"
 #include "hv_probe.h"
+#include "hv_deep.h"
+#include "self_integrity.h"
+#include "image_verify.h"
+#include "fs_filter.h"
 
 CORE_AC_GLOBAL g_Core;
 
@@ -53,7 +57,6 @@ static VOID CoreDeferredInit(PVOID Context);
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
-    UNREFERENCED_PARAMETER(RegistryPath);
     NTSTATUS status;
 
     RtlSecureZeroMemory(&g_Core, sizeof(g_Core));
@@ -85,6 +88,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         CORE_LOG("boot gates failed: 0x%08X", status);
         return status;
     }
+
+    // both of these only work from inside DriverEntry: the reloc directory is
+    // discardable, and RegistryPath is gone once we return.
+    status = SelfIntegrityCaptureLayout(DriverObject);
+    if (!NT_SUCCESS(status)) CORE_LOG("self layout failed: 0x%08X", status);
+
+    status = FsFilterPrepare(RegistryPath);
+    if (!NT_SUCCESS(status)) CORE_LOG("filter registry prep failed: 0x%08X", status);
 
     InterlockedExchange(&g_Core.InitState, 1);
 
@@ -121,6 +132,8 @@ static VOID CoreDeferredInit(PVOID Context)
 
     status = CryptoInit();
     if (!NT_SUCCESS(status)) { CORE_LOG("CryptoInit failed: 0x%08X", status); goto fail; }
+
+    (VOID)SelfIntegrityBaseline();
 
     status = EventsInit();
     if (!NT_SUCCESS(status)) { CORE_LOG("EventsInit failed: 0x%08X", status); goto fail; }
@@ -203,6 +216,13 @@ static VOID CoreDeferredInit(PVOID Context)
     (VOID)VhdDetectSnapshot();
 
     (VOID)HvProbeInit();
+    (VOID)HvDeepInit();
+
+    status = ImageVerifyInit();
+    if (!NT_SUCCESS(status)) CORE_LOG("ImageVerifyInit failed: 0x%08X", status);
+
+    status = FsFilterStart(g_Core.DriverObject);
+    if (!NT_SUCCESS(status)) CORE_LOG("FsFilterStart failed: 0x%08X", status);
 
     // ssdt baseline needs the page walker alive (it runs its own PwInit but
     // image_backing already initialized it a few steps back) and needs
@@ -231,6 +251,8 @@ static VOID CoreDeferredInit(PVOID Context)
 
 fail:
     InterlockedExchange(&g_Core.InitState, 3);
+    FsFilterStop();
+    ImageVerifyShutdown();
     HookAuditUnregisterCallbacks();
     CoreUnregisterCallbacks();
 }
@@ -449,6 +471,8 @@ static VOID CorePollWorker(PVOID Context)
                 }
             }
 
+            if (HandlerGateAllowed(AC_H_SELFINTG))   (VOID)SelfIntegrityVerify();
+
             if (HandlerGateAllowed(AC_H_HEARTBEAT))
             {
                 (VOID)EventsEmitHeartbeat();
@@ -474,6 +498,7 @@ static VOID CorePollWorker(PVOID Context)
             if (HandlerGateAllowed(AC_H_ENV))        (VOID)HvProbeVerify();
             if (HandlerGateAllowed(AC_H_SSDT))       (VOID)SsdtIntegrityVerify();
             if (HandlerGateAllowed(AC_H_DXGK))       (VOID)DxgkGuardVerify();
+            if (HandlerGateAllowed(AC_H_HVDEEP))     (VOID)HvDeepVerify();
             (VOID)ChannelFlushPending();
         }
 
@@ -506,9 +531,13 @@ VOID CoreDriverUnload(PDRIVER_OBJECT DriverObject)
     }
 
     NmiWatchdogUnregister();
+    FsFilterStop();
+    ImageVerifyShutdown();
     CoreUnregisterCallbacks();
     HookAuditUnregisterCallbacks();
     AcTamperDisarm();
+    HvDeepShutdown();
+    SelfIntegrityShutdown();
     DxgkGuardShutdown();
     SsdtIntegrityShutdown();
     VhdDetectShutdown();

@@ -159,17 +159,18 @@ static VOID HwidEnumeratePci(PHWID_EXTENDED_FINGERPRINT ext)
 
 static BOOLEAN HwidReadEdidForDevice(HANDLE deviceKey, PHWID_MONITOR_FINGERPRINT mon)
 {
-    static const UCHAR eParams[] =
-        { 0x44^0x5A, 0x65^0x5A, 0x76^0x5A, 0x69^0x5A, 0x63^0x5A, 0x65^0x5A,
-          0x20^0x5A, 0x50^0x5A, 0x61^0x5A, 0x72^0x5A, 0x61^0x5A, 0x6D^0x5A,
-          0x65^0x5A, 0x74^0x5A, 0x65^0x5A, 0x72^0x5A, 0x73^0x5A };
-    static const UCHAR eEdid[] =
-        { 0x45^0x5A, 0x44^0x5A, 0x49^0x5A, 0x44^0x5A };
+    // Device Parameters
+    static const UCHAR kEncParams[] = {
+        0xBE, 0xF1, 0xBF, 0x5E, 0xA2, 0x25, 0x58, 0x0C, 0xE3, 0x30, 0xB9, 0xF5,
+        0xD4, 0x09, 0x0F, 0x25, 0x69
+    };
+    // EDID
+    static const UCHAR kEncEdid[] = { 0xAD, 0xA8, 0x89, 0x6B };
 
-    WCHAR nameParams[sizeof(eParams) + 1];
-    WCHAR nameEdid[sizeof(eEdid) + 1];
-    CoreStrDecodeW(eParams, sizeof(eParams), 0x5A, nameParams, ARRAYSIZE(nameParams));
-    CoreStrDecodeW(eEdid,   sizeof(eEdid),   0x5A, nameEdid,   ARRAYSIZE(nameEdid));
+    WCHAR nameParams[sizeof(kEncParams) + 1];
+    WCHAR nameEdid[sizeof(kEncEdid) + 1];
+    CoreStrDecodeW(kEncParams, sizeof(kEncParams), 0x83DDE4AFFCE87DB2ULL, nameParams, ARRAYSIZE(nameParams));
+    CoreStrDecodeW(kEncEdid,   sizeof(kEncEdid),   0x2093B1F3AC3A483EULL, nameEdid,   ARRAYSIZE(nameEdid));
 
     UNICODE_STRING sub;
     OBJECT_ATTRIBUTES oa;

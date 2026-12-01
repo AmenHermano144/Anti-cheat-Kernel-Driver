@@ -1,4 +1,5 @@
 #include "strings.h"
+#include "ac_asm.h"
 
 SIZE_T CoreStrLenA(const CHAR *s)
 {
@@ -166,25 +167,44 @@ VOID CoreLowercaseW(WCHAR *s)
     while (*s) { *s = LowerW(*s); s++; }
 }
 
-VOID CoreStrDecodeW(const UCHAR *enc, SIZE_T len, UCHAR key, WCHAR *outBuf, SIZE_T outCap)
+// keystream is splitmix64(seed ^ block * golden), one block per 8 output
+// bytes. the single-byte xor this replaced fell to a 255-key sweep plus a
+// wordlist; a 64-bit seed per string doesn't. tools/str_enc.py is the
+// encoder and has to stay in lockstep with this.
+static UCHAR StrKeyByte(ULONG64 seed, SIZE_T i, ULONG64 *block, SIZE_T *blockIdx)
+{
+    SIZE_T b = i >> 3;
+    if (b != *blockIdx)
+    {
+        *block    = AcSplitMix64(seed ^ ((ULONG64)b * 0x9E3779B97F4A7C15ULL));
+        *blockIdx = b;
+    }
+    return (UCHAR)(*block >> ((i & 7) * 8));
+}
+
+VOID CoreStrDecodeW(const UCHAR *enc, SIZE_T len, ULONG64 seed, WCHAR *outBuf, SIZE_T outCap)
 {
     if (!outBuf || outCap == 0) return;
-    SIZE_T i = 0;
+    ULONG64 block = 0;
+    SIZE_T  blockIdx = (SIZE_T)-1;
+    SIZE_T  i = 0;
     while (i < len && i + 1 < outCap)
     {
-        outBuf[i] = (WCHAR)((UCHAR)(enc[i] ^ key));
+        outBuf[i] = (WCHAR)(UCHAR)(enc[i] ^ StrKeyByte(seed, i, &block, &blockIdx));
         i++;
     }
     outBuf[i] = 0;
 }
 
-VOID CoreStrDecodeA(const UCHAR *enc, SIZE_T len, UCHAR key, CHAR *outBuf, SIZE_T outCap)
+VOID CoreStrDecodeA(const UCHAR *enc, SIZE_T len, ULONG64 seed, CHAR *outBuf, SIZE_T outCap)
 {
     if (!outBuf || outCap == 0) return;
-    SIZE_T i = 0;
+    ULONG64 block = 0;
+    SIZE_T  blockIdx = (SIZE_T)-1;
+    SIZE_T  i = 0;
     while (i < len && i + 1 < outCap)
     {
-        outBuf[i] = (CHAR)((UCHAR)(enc[i] ^ key));
+        outBuf[i] = (CHAR)(UCHAR)(enc[i] ^ StrKeyByte(seed, i, &block, &blockIdx));
         i++;
     }
     outBuf[i] = 0;

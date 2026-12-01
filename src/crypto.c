@@ -1,5 +1,6 @@
 #include "crypto.h"
 #include "backend_pubkey.h"
+#include "self_integrity.h"
 #include <bcrypt.h>
 
 #define ECC_COORD_LEN 32
@@ -23,6 +24,7 @@ typedef struct _CRYPTO_KDF_TAIL
     UCHAR ClientPub[CRYPTO_ECC_PUB_LEN];
     UCHAR ServerPub[CRYPTO_ECC_PUB_LEN];
     ULONG Pid;
+    UCHAR Attest[SELF_INTG_DIGEST_LEN];
 } CRYPTO_KDF_TAIL;
 #pragma pack(pop)
 
@@ -40,7 +42,7 @@ typedef struct _CRYPTO_SESSION
 } CRYPTO_SESSION;
 
 static const UCHAR g_TicketLabel[12]  = { 'c','o','r','e','a','c','-','k','x','-','v','1' };
-static UCHAR       g_SessionLabel[]   = "coreac-session-v1";
+static UCHAR       g_SessionLabel[]   = "coreac-session-v2";
 
 static BCRYPT_ALG_HANDLE g_HashAlg = NULL;
 static BCRYPT_ALG_HANDLE g_AesAlg = NULL;
@@ -232,7 +234,7 @@ NTSTATUS CryptoIssueChallenge(UCHAR outChallenge[CRYPTO_CHALLENGE_LEN])
 
 static NTSTATUS DeriveSessionKey(BCRYPT_SECRET_HANDLE secret, const CRYPTO_KDF_TAIL *tail, UCHAR outKey[32])
 {
-    // K = SHA-256(label || Z || clientPub || serverPub || pid)
+    // K = SHA-256(label || Z || clientPub || serverPub || pid || attest)
     BCryptBuffer params[3];
     params[0].BufferType = KDF_HASH_ALGORITHM;
     params[0].cbBuffer   = sizeof(BCRYPT_SHA256_ALGORITHM);
@@ -313,6 +315,12 @@ NTSTATUS CryptoHandshake(const UCHAR clientPub[CRYPTO_ECC_PUB_LEN],
     RtlCopyMemory(tail.ServerPub, serverBlob.Xy, sizeof(tail.ServerPub));
     tail.Pid = clientPid;
 
+    // the companion folds in the clean digest the backend published for this
+    // build. a patched verdict, a debugger or a touched .text changes ours,
+    // so the keys silently disagree and the session never produces a record
+    // the backend can open. there is no local branch here to nop.
+    SelfIntegrityComputeAttest(tail.Attest);
+
     s = DeriveSessionKey(secret, &tail, key);
     if (!NT_SUCCESS(s)) goto done;
 
@@ -334,6 +342,7 @@ NTSTATUS CryptoHandshake(const UCHAR clientPub[CRYPTO_ECC_PUB_LEN],
 
 done:
     RtlSecureZeroMemory(key, sizeof(key));
+    RtlSecureZeroMemory(&tail, sizeof(tail));
     if (secret)    BCryptDestroySecret(secret);
     if (ephemeral) BCryptDestroyKey(ephemeral);
     if (peer)      BCryptDestroyKey(peer);

@@ -184,12 +184,13 @@ static VOID BuildPdoList(VOID)
 {
     g_PdoCount = 0;
 
-    static const UCHAR encPciDriver[] =
-        { 0x5C^0x2E, 0x44^0x2E, 0x72^0x2E, 0x69^0x2E, 0x76^0x2E, 0x65^0x2E, 0x72^0x2E,
-          0x5C^0x2E, 0x70^0x2E, 0x63^0x2E, 0x69^0x2E };
+    // \Driver\pci
+    static const UCHAR kEncPciDriver[] = {
+        0xEE, 0x7D, 0xBD, 0x51, 0x99, 0x15, 0xF6, 0x6F, 0x88, 0x41, 0xC2
+    };
 
-    WCHAR pciBuf[sizeof(encPciDriver) + 1];
-    CoreStrDecodeW(encPciDriver, sizeof(encPciDriver), 0x2E, pciBuf, ARRAYSIZE(pciBuf));
+    WCHAR pciBuf[sizeof(kEncPciDriver) + 1];
+    CoreStrDecodeW(kEncPciDriver, sizeof(kEncPciDriver), 0x1D100A9933D3B53BULL, pciBuf, ARRAYSIZE(pciBuf));
 
     UNICODE_STRING pciName;
     RtlInitUnicodeString(&pciName, pciBuf);

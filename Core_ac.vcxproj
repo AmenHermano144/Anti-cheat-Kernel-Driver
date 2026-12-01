@@ -85,7 +85,8 @@
     <Link>
       <AdditionalDependencies>ntoskrnl.lib;hal.lib;ksecdd.lib;cng.lib;fltMgr.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <EntryPointSymbol>DriverEntry</EntryPointSymbol>
-      <AdditionalOptions>/INTEGRITYCHECK %(AdditionalOptions)</AdditionalOptions>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalOptions>/INTEGRITYCHECK /PDBALTPATH:%_PDB% %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -130,6 +131,10 @@
     <ClCompile Include="src\handler_gate.c" />
     <ClCompile Include="src\ac_anchor.c" />
     <ClCompile Include="src\hv_probe.c" />
+    <ClCompile Include="src\hv_deep.c" />
+    <ClCompile Include="src\self_integrity.c" />
+    <ClCompile Include="src\image_verify.c" />
+    <ClCompile Include="src\fs_filter.c" />
     <ClCompile Include="src\hwid_history.c" />
     <ClCompile Include="src\ssdt_integrity.c" />
     <ClCompile Include="src\dxgk_guard.c" />
@@ -139,6 +144,10 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\core.h" />
+    <ClInclude Include="src\hv_deep.h" />
+    <ClInclude Include="src\self_integrity.h" />
+    <ClInclude Include="src\image_verify.h" />
+    <ClInclude Include="src\fs_filter.h" />
     <ClInclude Include="src\strings.h" />
     <ClInclude Include="src\imports.h" />
     <ClInclude Include="src\anti_tamper.h" />

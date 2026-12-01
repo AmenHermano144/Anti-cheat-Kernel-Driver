@@ -1,7 +1,12 @@
 #include "imports_hash.h"
 #include "core.h"
+#include "ac_asm.h"
+#include <bcrypt.h>
 
 AC_IMPORT_DESC g_AcImports[AC_IMP_COUNT] = { 0 };
+
+#pragma section(".data$zz", read, write)
+__declspec(allocate(".data$zz")) ULONG64 g_AcImportSecret = 0;
 
 static PVOID g_NtBase = NULL;
 static ULONG g_NtSize = 0;
@@ -180,26 +185,26 @@ static PVOID FindExport(PVOID imgBase, ULONG64 nameHash)
     return NULL;
 }
 
-static ULONG64 DeriveXorKey(ULONG idx, ULONG64 nameHash)
+static ULONG64 ImportRandom64(VOID)
 {
-    // per-descriptor key: mix the slot index, the name hash and the boot
-    // cookie so two boots of the same build produce two completely different
-    // encoded_ptr tables. the rolling_key nibble lives at the low 8 bits so
-    // a byte-wise scanner that learned "+0x08 of a 24-byte row" from one
-    // boot gets nothing from the next.
-    ULONG64 key = CoreBootCookie();
-    key ^= nameHash;
-    key ^= ((ULONG64)idx * 0x9E3779B97F4A7C15ULL);
-    key ^= ((ULONG64)__rdtsc() & 0xFFFFFFFFULL);
-    return key;
+    ULONG64 v = 0;
+    if (!NT_SUCCESS(BCryptGenRandom(NULL, (PUCHAR)&v, sizeof(v), BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
+        v = AcSplitMix64(AcRdtscSerialized() ^ CoreBootCookie() ^ (ULONG64)(ULONG_PTR)&v);
+    return v;
 }
 
-static VOID InstallImport(ULONG idx, PVOID target, ULONG64 nameHash)
+// must mirror AcResolveImportA in ac_asm.asm exactly
+static ULONG64 ImportRowKey(ULONG idx)
 {
-    ULONG64 key = DeriveXorKey(idx, nameHash);
-    g_AcImports[idx].XorKey     = key;
-    g_AcImports[idx].EncodedPtr = ((ULONG64)(ULONG_PTR)target) ^ key;
-    g_AcImports[idx].Reserved   = CoreBootCookie() ^ (ULONG64)idx;
+    PAC_IMPORT_DESC row = &g_AcImports[idx];
+    return AcSplitMix64(row->Salt ^ g_AcImportSecret ^ (ULONG64)(ULONG_PTR)row);
+}
+
+static VOID InstallImport(ULONG idx, PVOID target)
+{
+    g_AcImports[idx].Salt       = ImportRandom64();
+    g_AcImports[idx].Decoy      = ImportRandom64();
+    g_AcImports[idx].EncodedPtr = ((ULONG64)(ULONG_PTR)target) ^ ImportRowKey(idx);
 }
 
 PVOID AcImportsGetNtBase(VOID) { return g_NtBase; }
@@ -236,6 +241,8 @@ NTSTATUS AcImportsResolve(PDRIVER_OBJECT DriverObject)
     g_NtBase = ntBase;
     g_NtSize = FindModuleSize(DriverObject, AC_HASH_NTOSKRNL);
 
+    g_AcImportSecret = ImportRandom64();
+
     struct _ENTRY { ULONG idx; ULONG64 hash; PVOID base; } table[] =
     {
         { AC_IMP_ZwQuerySystemInformation,           AC_HASH_ZwQuerySystemInformation,           ntBase },
@@ -268,14 +275,14 @@ NTSTATUS AcImportsResolve(PDRIVER_OBJECT DriverObject)
     for (ULONG i = 0; i < ARRAYSIZE(table); i++)
     {
         PVOID p = FindExport(table[i].base, table[i].hash);
-        InstallImport(table[i].idx, p, table[i].hash);
+        InstallImport(table[i].idx, p);
     }
 
     // HalSendNMI may live in either hal or ntoskrnl depending on the build.
     PVOID halNmi = NULL;
     if (halBase) halNmi = FindExport(halBase, AC_HASH_HalSendNMI);
     if (!halNmi) halNmi = FindExport(ntBase, AC_HASH_HalSendNMI);
-    InstallImport(AC_IMP_HalSendNMI, halNmi, AC_HASH_HalSendNMI);
+    InstallImport(AC_IMP_HalSendNMI, halNmi);
 
     if (AcResolveImport(AC_IMP_ZwQuerySystemInformation) == NULL)          return STATUS_NOT_FOUND;
     if (AcResolveImport(AC_IMP_ObReferenceObjectByName) == NULL)           return STATUS_NOT_FOUND;

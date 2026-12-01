@@ -3,8 +3,10 @@
 #include "events.h"
 #include "anti_tamper.h"
 #include "wire_records.h"
+#include "strings.h"
 
 #define SB_SYSTEM_SECUREBOOT_INFO_CLASS   0x91u
+#define SB_SYSTEM_SECUREBOOT_POLICY_CLASS 0x92u
 
 #define SB_TPM_ST_NO_SESSIONS             0x8001u
 #define SB_TPM_CC_PCR_READ                0x0000017Eu
@@ -25,6 +27,31 @@ typedef struct _SB_SYSTEM_SECUREBOOT_INFO
     BOOLEAN SecureBootCapable;
 } SB_SYSTEM_SECUREBOOT_INFO, *PSB_SYSTEM_SECUREBOOT_INFO;
 #pragma pack(pop)
+
+typedef struct _SB_SYSTEM_SECUREBOOT_POLICY_INFO
+{
+    GUID  PolicyPublisher;
+    ULONG PolicyVersion;
+    ULONG PolicyOptions;
+} SB_SYSTEM_SECUREBOOT_POLICY_INFO, *PSB_SYSTEM_SECUREBOOT_POLICY_INFO;
+
+// \Registry\Machine\SYSTEM\CurrentControlSet\Control\SecureBoot\State
+static const UCHAR kEncSbStatePath[] = {
+    0x53, 0x8F, 0xDC, 0x02, 0xB6, 0x2C, 0xEC, 0xC3, 0x64, 0xDF, 0x61, 0xC9,
+    0x1F, 0x07, 0x33, 0xBE, 0x30, 0x9D, 0x12, 0xF3, 0xEE, 0xC3, 0x46, 0x0B,
+    0x93, 0x37, 0x94, 0x2E, 0x4B, 0x1A, 0x0B, 0xBC, 0x67, 0x34, 0xBE, 0x4D,
+    0xA4, 0x17, 0xBC, 0xE1, 0xC4, 0x28, 0x49, 0x48, 0x32, 0x0D, 0xF9, 0x54,
+    0x8B, 0x2C, 0x08, 0xE8, 0xE3, 0x8A, 0xD1, 0x86, 0xE0, 0x26, 0xA5, 0x3F,
+    0xD6, 0x45, 0xE0, 0x1F, 0xB3, 0x43, 0xEA
+};
+#define kSeedSbStatePath 0xDA04405CF6DFAF0CULL
+
+// UEFISecureBootEnabled
+static const UCHAR kEncSbStateValue[] = {
+    0xB6, 0x52, 0xD9, 0x08, 0x79, 0xAA, 0xCC, 0x43, 0x6B, 0x31, 0x97, 0xA8,
+    0x02, 0xA4, 0xF4, 0x2B, 0x9B, 0xE3, 0x8C, 0xE7, 0x94
+};
+#define kSeedSbStateValue 0xFB2F7F748B069FF9ULL
 
 static const GUID g_EfiGlobalVariableGuid =
 { 0x8BE4DF61, 0x93CA, 0x11D2, { 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C } };
@@ -252,14 +279,31 @@ static NTSTATUS SbReadSysinfo(BOOLEAN *outEnabled, BOOLEAN *outCapable)
     return STATUS_SUCCESS;
 }
 
+// the loader hands ntoskrnl the firmware secure boot state and the kernel
+// mirrors it into SharedDataFlags (KUSER_SHARED_DATA+0x2F0, bit 7). it is a
+// plain memory read with no syscall or efi runtime call behind it, so a
+// hook that fakes class 0x91 or the efi variable doesn't reach it.
+static BOOLEAN SbReadKuserEnabled(VOID)
+{
+    return (SharedUserData->SharedDataFlags & SHARED_GLOBAL_FLAGS_SECURE_BOOT_ENABLED) != 0;
+}
+
+static NTSTATUS SbReadPolicy(PSB_SYSTEM_SECUREBOOT_POLICY_INFO out)
+{
+    RtlZeroMemory(out, sizeof(*out));
+    ULONG ret = 0;
+    return ZwQuerySystemInformation(SB_SYSTEM_SECUREBOOT_POLICY_CLASS, out, sizeof(*out), &ret);
+}
+
 static BOOLEAN SbReadRegistryEnabled(VOID)
 {
     UNICODE_STRING keyPath;
     OBJECT_ATTRIBUTES oa;
     HANDLE key = NULL;
 
-    RtlInitUnicodeString(&keyPath,
-        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State");
+    WCHAR pathBuf[sizeof(kEncSbStatePath) + 1];
+    CoreStrDecodeW(kEncSbStatePath, sizeof(kEncSbStatePath), kSeedSbStatePath, pathBuf, ARRAYSIZE(pathBuf));
+    RtlInitUnicodeString(&keyPath, pathBuf);
     InitializeObjectAttributes(&oa, &keyPath,
                                OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
                                NULL, NULL);
@@ -267,8 +311,10 @@ static BOOLEAN SbReadRegistryEnabled(VOID)
     NTSTATUS s = ZwOpenKey(&key, KEY_READ, &oa);
     if (!NT_SUCCESS(s)) return FALSE;
 
+    WCHAR valueBuf[sizeof(kEncSbStateValue) + 1];
+    CoreStrDecodeW(kEncSbStateValue, sizeof(kEncSbStateValue), kSeedSbStateValue, valueBuf, ARRAYSIZE(valueBuf));
     UNICODE_STRING valueName;
-    RtlInitUnicodeString(&valueName, L"UEFISecureBootEnabled");
+    RtlInitUnicodeString(&valueName, valueBuf);
 
     UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
     ULONG resultLength = 0;
@@ -306,6 +352,11 @@ static VOID SbEmitWireReport(const SECUREBOOT_ATTEST_REPORT *rep)
     w.Pcr14Valid      = rep->Pcr14Valid;
     w.Pcr7AllZero     = rep->Pcr7AllZero;
     w.Pcr7Drift       = rep->Pcr7Drift;
+    w.KuserEnabled    = rep->KuserEnabled;
+    w.PolicyReadable  = rep->PolicyReadable;
+    w.PolicyVersion   = rep->PolicyVersion;
+    w.PolicyOptions   = rep->PolicyOptions;
+    w.PolicyPublisher = rep->PolicyPublisher;
 
     RtlCopyMemory(w.Pcr0Sha256,   rep->Pcr0Sha256,   32);
     RtlCopyMemory(w.Pcr7Sha256,   rep->Pcr7Sha256,   32);
@@ -334,6 +385,13 @@ static ULONG SbClassify(const SECUREBOOT_ATTEST_REPORT *rep, ULONG *outFlags)
         if (rep->SysinfoEnabled) anyOn = TRUE; else anyOff = TRUE;
     }
     if (anyOn && anyOff) flags |= SB_FLAG_CLAIM_DISAGREEMENT;
+
+    // kuser is deliberately not a vote in anySaysOn: on its own it can't
+    // turn the state on. what it does is dissent. a hook that fakes efi and
+    // class 0x91 together leaves kuser as the lone off. kept as a flag and
+    // not SUSPICIOUS because the backend should confirm it per build first.
+    if ((rep->KuserEnabled && anyOff && !anyOn) || (!rep->KuserEnabled && anyOn))
+        flags |= SB_FLAG_KUSER_DISAGREE;
 
     if (!rep->EfiReadable && !rep->SysinfoReadable && !rep->Pcr7Valid)
     {
@@ -405,6 +463,22 @@ static NTSTATUS SbCollect(SECUREBOOT_ATTEST_REPORT *rep, BOOLEAN captureBaseline
         rep->Flags |= SB_FLAG_SYSINFO_READABLE;
         if (sysEn)  rep->Flags |= SB_FLAG_SYSINFO_ENABLED;
         if (sysCap) rep->Flags |= SB_FLAG_SYSINFO_CAPABLE;
+    }
+
+    if (SbReadKuserEnabled())
+    {
+        rep->KuserEnabled = TRUE;
+        rep->Flags |= SB_FLAG_KUSER_ENABLED;
+    }
+
+    SB_SYSTEM_SECUREBOOT_POLICY_INFO policy;
+    if (NT_SUCCESS(SbReadPolicy(&policy)))
+    {
+        rep->PolicyReadable  = TRUE;
+        rep->PolicyVersion   = policy.PolicyVersion;
+        rep->PolicyOptions   = policy.PolicyOptions;
+        rep->PolicyPublisher = policy.PolicyPublisher;
+        rep->Flags |= SB_FLAG_POLICY_READABLE;
     }
 
     if (SbReadRegistryEnabled())

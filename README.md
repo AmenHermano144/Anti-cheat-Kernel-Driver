@@ -29,7 +29,7 @@ A Windows x64 kernel-mode anti-cheat driver designed for competitive multiplayer
 </details>
 
 <details>
-<summary><b>Detection surfaces</b> — 24 detectors, what each one closes</summary>
+<summary><b>Detection surfaces</b> — 28 detectors, what each one closes</summary>
 
 - [7. Detection surfaces](#7-detection-surfaces)
   - [7.1 BYOVD scanner](#71-byovd-scanner)
@@ -56,6 +56,10 @@ A Windows x64 kernel-mode anti-cheat driver designed for competitive multiplayer
   - [7.22 VHD / Hyper-V storage mount detector](#722-vhd--hyper-v-storage-mount-detector)
   - [7.23 SSDT / KiSystemCall64 integrity](#723-ssdt--kisystemcall64-integrity)
   - [7.24 DXGK guard (dxgkrnl bulk hash)](#724-dxgk-guard-dxgkrnl-bulk-hash)
+  - [7.25 Deep hypervisor probes](#725-deep-hypervisor-probes)
+  - [7.26 Self-integrity and attested session key](#726-self-integrity-and-attested-session-key)
+  - [7.27 Code-integrity image verification callback](#727-code-integrity-image-verification-callback)
+  - [7.28 File-system minifilter](#728-file-system-minifilter)
 
 </details>
 
@@ -151,7 +155,7 @@ Only `DriverEntry` runs synchronously. Device registration, callback installatio
 | `anti_tamper.{c,h}` | Boot cookie XOR-pair, LSTAR / DEBUGCTL / stack-cookie checks, readiness XOR-pair (`InitReadyFlag`) that gates `HandleMux` until every baseline module is armed |
 | `ac_anchor.{c,h}` | Return-site anchor — captures `DriverStart` / `DriverSize` from the kldr entry at `DriverEntry` time; `AcAnchorCheckCallerRip()` uses `_ReturnAddress()` to validate every IOCTL caller's RIP against the driver's own `.text` range so a transplanted dispatcher running from a relocated copy fails the check |
 | `nmi_watchdog.{c,h}` | NMI callback + cross-CPU sweep via `HalSendNMI` |
-| `env_checks.{c,h}` | Safe boot, hypervisor cpuid gate, kernel-debugger probe, module enumeration |
+| `env_checks.{c,h}` | Safe boot (`InitSafeBootMode` resolved by export-name hash, no string and no `MmGetSystemRoutineAddress`), hypervisor cpuid gate, kernel-debugger probe, module enumeration |
 | `ioctl.{c,h}` | Major function dispatch and IOCTL handlers |
 | `channels.{c,h}` | SPSC event ring, per-kind blob slots with case-insensitive wide-char lookup |
 | `wire_records.{c,h}` | Typed record layouts (heartbeat, process attach, image load, BYOVD, PML4 anomaly, tamper, HWID, unbacked exec, input hijack, PiDDB/MmUnloaded tamper, signature reject, hook/handle audit, overlay detect) |
@@ -176,7 +180,7 @@ Only `DriverEntry` runs synchronously. Device registration, callback installatio
 | `image_backing.{c,h}` | Image-backing integrity scanner driven by `page_walker`: per-module PE parse through physical reads, SHA-256 of the first executable section, per-leaf classification (RWX, writable .text, NX cleared, large-page backing), hole-ratio and hash-drift diff vs. the boot baseline; emits `PAGE_WALK_ANOMALY` |
 | `win32k_guard.{c,h}` | Session-space inline-hook detector for `win32kbase!SynthesizeMouseInput`: attaches to a GUI session process (winlogon / explorer) so win32k is addressable, pattern-locates the function, hashes a 256-byte sample via `page_walker`, diffs each heartbeat; also flags a jmp-shaped prologue (`E9 ??`, `FF 25`, `mov rax, imm64; jmp rax`); emits `WIN32K_HOOK` |
 | `mouse_polling.{c,h}` | Passive polling-statistics detector for synthetic-input hardware (Macku / KMBox-class devices): a 1 ms `KTIMER` + DPC samples each `MouClass` device's `DeviceExtension.WritePointer` without hooking anything, derives per-packet Δt, rolls a 100-sample window, and computes σ, burst rate (Δt < 0.5 ms), instant Hz, and max-packets-per-tick; emits `MOUSE_POLLING` with verdict `WAITING` / `NATURAL` / `SUSPICIOUS` / `INJECTION` |
-| `secureboot_attest.{c,h}` | Secure Boot ↔ TPM PCR cross-check: reads the `SecureBoot` and `SetupMode` EFI variables (`EFI_GLOBAL_VARIABLE_GUID`), `SystemSecureBootInformation` (class `0x91`), the `UEFISecureBootEnabled` registry value, and submits `TPM2_PCR_Read` against `\Device\TPM` (falling back to `\Device\TCM`) for PCR[0] (CRTM / firmware), PCR[7] (Secure Boot policy — PK/KEK/db/dbx), and PCR[14] (boot authority / CustomKernelSigners); fails closed when no TPM is addressable, exposes each software claim independently so disagreements are themselves a signal, re-reads PCR[7] at every heartbeat to catch runtime TPM-answer drift, and emits `WIRE_REC_SECUREBOOT_REPORT` with the full set of flags, state and raw SHA-256 digests |
+| `secureboot_attest.{c,h}` | Secure Boot ↔ TPM PCR cross-check: reads the `SecureBoot` and `SetupMode` EFI variables (`EFI_GLOBAL_VARIABLE_GUID`), `SystemSecureBootInformation` (class `0x91`), `SystemSecureBootPolicyInformation` (class `0x92`), the syscall-free `KUSER_SHARED_DATA.SharedDataFlags` bit, the `UEFISecureBootEnabled` registry value, and submits `TPM2_PCR_Read` against `\Device\TPM` (falling back to `\Device\TCM`) for PCR[0] (CRTM / firmware), PCR[7] (Secure Boot policy — PK/KEK/db/dbx), and PCR[14] (boot authority / CustomKernelSigners); fails closed when no TPM is addressable, exposes each software claim independently so disagreements are themselves a signal, re-reads PCR[7] at every heartbeat to catch runtime TPM-answer drift, and emits `WIRE_REC_SECUREBOOT_REPORT` with the full set of flags, state and raw SHA-256 digests |
 | `hvci_require.{c,h}` | HVCI / Core Isolation requirement check: queries `SystemCodeIntegrityInformation` (class `103`) for the live `CodeIntegrityOptions` bitmap, probes `CPUID.1:ECX[31]` + leaf `0x40000000` for hypervisor presence and vendor id (`Microsoft Hv` vs anything else), reads the `DeviceGuard\EnableVirtualizationBasedSecurity` + `DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity\Enabled` registry DWORDs, cross-checks the layers, classifies into `UNSUPPORTED` / `AVAILABLE_OFF` / `AUDIT_ONLY` / `ENFORCING` / `STRICT` / `TEST_SIGNING`, and emits `WIRE_REC_HVCI_REPORT` + `WIRE_REC_TAMPER(AC_TAMPER_REASON_HVCI)` when HVCI is not actually enforcing or when the state drifts at runtime |
 | `os_version_gate.{c,h}` | Advisory Windows build gate (informational, not enforcing): calls `RtlGetVersion` and reads `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\UBR` to capture major/minor/build/UBR/product-type/suite, classifies against a minimum build (default `26200` for Windows 11 25H2), emits `WIRE_REC_OS_VERSION` with full version metadata and a flag bitmap the backend can use to soft-kick or audit; never raises tamper on its own |
 | `vbs_require.{c,h}` | VBS / VSM (Virtualization-Based Security — the secure kernel) requirement: `SystemIsolatedUserModeInformation` (class `165`) for the first flag byte that indicates secure kernel running + HVCI running + firmware page protection + encryption key availability, CPUID hypervisor probe for presence + vendor, `DeviceGuard\EnableVirtualizationBasedSecurity` + `RequirePlatformSecurityFeatures` + LSA `LsaCfgFlags` registry, cross-check for policy-vs-live disagreement, classify into `UNSUPPORTED` / `AVAILABLE_OFF` / `ENABLED` / `STRICT`, runtime drift on the IUM flag byte; emits `WIRE_REC_VBS_REPORT` + `TAMPER(VBS)` when the secure kernel is not running |
@@ -187,10 +191,14 @@ Only `DriverEntry` runs synchronously. Device registration, callback installatio
 | `ssdt_integrity.{c,h}` | SSDT / `KiSystemCall64` dispatcher integrity, passive and HVCI-friendly: physical-reads 512 B at `LSTAR` and 128 B at each of 10 hot `Nt*` export prologues via `page_walker`, SHA-256 at baseline + heartbeat, prologue shape check for `E9 / FF 25 / mov rax,imm64;jmp rax / mov r10,imm64;jmp r10`. Also pattern-scans `KiSystemCall64` for the rip-relative `lea r10/r11` that resolves `KeServiceDescriptorTable`, validates the descriptor shape (ServiceTable inside ntoskrnl, `TableSize` ∈ [0x80, 0x400]), and hashes the descriptor (32 B) + the full `ServiceTable` array (`TableSize*4` B). Emits `WIRE_REC_SSDT_HOOK` (type `0x68`) + `TAMPER(0x1017)` on any drift, with separate flag bits for syscall / export / KSDT / service-table drift. The physical read returns the actual bytes the CPU will execute, which no virtual-address hook can lie about |
 | `dxgk_guard.{c,h}` | Display-pipeline integrity: resolves `dxgkrnl.sys` base + size from the kldr list, physical-hashes the first 32 KB of the image via `page_walker` at baseline + heartbeat, and flags inline-JMP prologues or bulk drift. Baseline is lazy — `dxgkrnl` loads with the display stack, often after `DriverEntry`, so the worker retries baseline each heartbeat until it succeeds and surfaces `DXGK_HOOK_FLAG_NOT_LOADED` once at attempt 10 if it never does. Also detects module relocation (`MODULE_SHIFTED`) and re-baselines against the new address rather than emitting a drift stream. Emits `WIRE_REC_DXGK_HOOK` (type `0x69`) + `TAMPER(0x101A)`; this is the surface ESP / aimbot overlay drivers hit when they patch `DxgkPresent` / flip / render-km paths |
 | `usermod.{c,h}` | User-mode module walker (PEB `InLoadOrderModuleList`); every read of target memory is probed and copied out under `__try`, and a failed walk is reported to the caller |
-| `strings.{c,h}` | Kernel-safe string primitives, FNV1a 32/64, memmem, hex formatter |
+| `strings.{c,h}` | Kernel-safe string primitives, FNV1a 32/64, memmem, hex formatter, and `CoreStrDecodeA/W`: encoded strings use a splitmix64 keystream under a 64-bit per-string seed (`tools/str_enc.py` is the encoder) |
 | `core.h` | Shared types, pool tags, device names, status codes |
 | `imports.h` | NT/ZW signatures not exposed by the WDK headers |
-| `imports_hash.{c,h}` | Descriptor-encoded kernel import table: each API lives as a 24-byte `AC_IMPORT_DESC { EncodedPtr, XorKey, Reserved }`, per-entry key derived from `BootCookie ^ nameHash ^ (idx*0x9E3779B97F4A7C15) ^ rdtsc` so two boots of the same build produce completely different encoded tables. `AcResolveImportA` (`ac_asm.asm`) does the decode in `.text` as a short stub (`lea r10,[g_AcImports]; lea r11,[rcx+rcx*2]; mov rax,[r10+r11*8]; xor rax,[r10+r11*8+8]; ret`) so no raw pointer ever lives at a resolvable address in `.data`. Also exposes `AcImportsResolveNtExportByHash` / `AcImportsFindModule` for `ssdt_integrity` and `dxgk_guard` |
+| `imports_hash.{c,h}` | Descriptor-encoded kernel import table: each API lives as a 24-byte `AC_IMPORT_DESC { EncodedPtr, Salt, Decoy }`. No key is stored: `AcResolveImportA` (`ac_asm.asm`) recomputes `splitmix64(Salt ^ g_AcImportSecret ^ &row)` on every call and XORs it into `EncodedPtr`, with the secret in its own `.data$zz` subsection (§17.6). Also exposes `AcImportsResolveNtExportByHash` / `AcImportsFindModule` for `ssdt_integrity`, `dxgk_guard`, `env_checks` and `image_verify` |
+| `hv_deep.{c,h}` | Deep hypervisor probes (§7.25): TF single-step across `cpuid`, `mov cr3` exit latency, CPUID↔CR4↔XCR0 coherence, hidden `0x40000000` leaf, cross-CPU feature consistency. Emits `WIRE_REC_HV_DEEP` (`0x6A`) + trust signals |
+| `self_integrity.{c,h}` | Reloc-normalized SHA-256 of our own executable sections, baselined at load and re-hashed each heartbeat with first-byte drift localization; also produces the branchless attest digest folded into the session KDF (§7.26). Emits `WIRE_REC_SELF_INTEGRITY` (`0x6B`) + `TAMPER(0x101B)` |
+| `image_verify.{c,h}` | `SeRegisterImageVerificationCallback` (resolved by hash) for every driver image code integrity validates: authenticode image hash, signer thumbprint, publisher / issuer, CI failure flag. Emits `WIRE_REC_IMAGE_VERIFY` (`0x6C`) (§7.27) |
+| `fs_filter.{c,h}` | File-system minifilter (altitude `385201`): user-mode creates-for-write and renames that produce a `.sys` file, flagged when they land in `\Windows\System32\drivers\`. Emits `WIRE_REC_FILE_EVENT` (`0x6D`) (§7.28) |
 
 ---
 
@@ -217,10 +225,14 @@ DriverEntry
  │    └─ ZwQuerySystemInformation(SystemKernelDebuggerInformation)
  │       → fail if KernelDebuggerEnabled && !KernelDebuggerNotPresent
  │
+ ├─ SelfIntegrityCaptureLayout()      exec sections + DIR64 fixups (reloc dir is discardable)
+ ├─ FsFilterPrepare(RegistryPath)     Instances\DefaultInstance + Altitude under the service key
+ │
  └─ ExQueueWorkItem(CoreDeferredInit, CriticalWorkQueue)
         ├─ CoreCreateDevices()                 \Device\CoreAC + \Device\CoreAC_EVT
         ├─ CoreApplyDeviceDacl()               SYSTEM + Admins GENERIC_ALL, deny-all otherwise
         ├─ ChannelInit() CryptoInit() EventsInit()
+        ├─ SelfIntegrityBaseline()             normalized .text hash + baseline copy for diffing
         ├─ AcTamperArm()                       snapshot LSTAR (0xC0000082)
         ├─ NmiWatchdogRegister()               KeRegisterNmiCallback
         ├─ PsSetLoadImageNotifyRoutine         image-load pipeline
@@ -250,6 +262,9 @@ DriverEntry
         ├─ VhdDetectInit + Snapshot            \Driver\vhdmp / storvsp / arcsas PDO baseline
         ├─ SsdtIntegrityInit + Baseline        KiSystemCall64 hash + KSDT scan + hot Nt* prologue hashes
         ├─ DxgkGuardInit + Baseline            dxgkrnl bulk hash (lazy — retries from heartbeat if absent)
+        ├─ HvDeepInit                          TF / CR3 / CPUID-coherence probes (trap probes gated off by default)
+        ├─ ImageVerifyInit                     SeRegisterImageVerificationCallback(SeImageTypeDriver)
+        ├─ FsFilterStart                       FltRegisterFilter + FltStartFiltering
         ├─ CoreStartWorker()                   30 s heartbeat loop
         └─ AcTamperSetInitComplete()           flip readiness xor-pair → HandleMux unblocks
 ```
@@ -334,13 +349,15 @@ The DACL is applied with `ObSetSecurityObjectByPointer` after device creation. B
 
 ## 6. Anti-tamper
 
-Five complementary checks:
+Six complementary checks:
 
 1. **LSTAR (`0xC0000082`).** Snapshotted during `AcTamperArm` into an XOR-pair. On every IOCTL dispatch and every NMI callback the current value is compared to the reference. Mismatch → tamper event is enqueued and the MSR is rewritten to the known-good value.
 2. **DEBUGCTL (`0x1D9`).** The LBR bit is checked from NMI context. If userland or a hypervisor flipped it to steal callstacks, we observe it where we can't be masked.
 3. **Stack cookie.** A per-boot XOR-pair derived from `__rdtsc`. Mismatch is routed through the tamper event producer.
 4. **Readiness XOR-pair.** `InitReadyFlag[0..1]` is cleared at boot and only flipped at the very end of `CoreDeferredInit`, after every baseline module has armed and `CoreStartWorker` returned OK. Verification is `a ^ b == 0xD15EA5EDBADC0FFE ^ CoreBootCookie()`. `HandleMux` consults this gate before every post-handshake operation and returns `CORE_AC_STATUS_NO_SESSION` + `TAMPER(AC_TAMPER_REASON_READINESS)` if the pair is not armed. Anything that zeros the pair at runtime (corruption, driver-image mutation that re-zeros `.data`) immediately locks the IOCTL surface instead of silently serving stale state.
 5. **Return-site anchor.** `AcAnchorInit` captures `DriverStart` / `DriverSize` from the kldr entry at `DriverEntry` time. `AcAnchorCheckCallerRip` reads `_ReturnAddress()` at every `HandleMux` entry and verifies the return site lives inside the driver's own `.text` range. A dispatcher transplanted to a relocated copy would run outside our image bounds and trip `TAMPER(AC_TAMPER_REASON_ANCHOR)` with the observed RIP.
+
+6. **Self-integrity.** `self_integrity` re-hashes our own executable sections each heartbeat against the load-time baseline and reports the first drifted byte; the same hash also feeds the session KDF, so a patched driver cannot hold a working session even if the drift report is suppressed (§7.26).
 
 Boot cookie, LSTAR reference, stack cookie and readiness flag are all stored exclusively as XOR-pairs so a lazy scanner looking for the live value by signature finds nothing. The boot cookie itself is 64 bits from the CNG system RNG (falling back to a TSC / performance-counter mix if the RNG is unavailable), stored as `{ mask, mask ^ cookie }` with an independent random mask.
 
@@ -698,6 +715,8 @@ The collector preserves each 32-byte digest verbatim in the report (and in the w
 | `0x00008000` | `BOOT_AUTHORITY_ZERO`    | `PCR[14]` (boot-authority / CustomKernelSigners) is 32 zero bytes |
 | `0x00010000` | `SUSPICIOUS`             | composite verdict — at least one of the mismatch conditions held |
 
+**Syscall-free fourth source.** The loader passes the firmware Secure Boot state to ntoskrnl, which mirrors it into `KUSER_SHARED_DATA.SharedDataFlags` (`+0x2F0`, `SHARED_GLOBAL_FLAGS_SECURE_BOOT_ENABLED`, bit 7). Reading it is a plain memory load with no syscall or EFI runtime call behind it, so a hook that fakes class `0x91` and the EFI variable together leaves it untouched. It is deliberately not a vote toward "enabled": it only dissents, and disagreement raises `SB_FLAG_KUSER_DISAGREE` (a flag, not `SUSPICIOUS`, until the backend has confirmed the bit per build). Class `0x92` adds the active policy publisher GUID, version and options (`SB_FLAG_POLICY_READABLE`). Some public write-ups place that bit at `+0x3C8`, but the WDK `C_ASSERT` pins `SharedDataFlags` at `+0x2F0`, and the driver uses the named field so it cannot drift.
+
 **What this closes that an EFI-only check cannot.** Anything that only reads `SecureBoot` / `SystemSecureBootInformation` / `UEFISecureBootEnabled` is reading software-visible state. All three can be made to agree while the boot measurements never happened — a bootkit, a kernel patch applied before Core_ac loads, or a spoofed userland response to the service's own query. PCR[7] is written by firmware before the boot manager hands off, and a hypervisor / vTPM that answers `PCR_Read` with whatever is asked can be caught by the runtime drift check (a real TPM's PCR[7] does not change inside a boot session). Doing this in-driver means the measurement is read where the attacker cannot sit between the OS and the attestation hardware through a userland shim.
 
 **What this does not cover yet** (tracked in §17):
@@ -959,6 +978,58 @@ Emits `WIRE_REC_SSDT_HOOK` (type `0x68`) containing `LstarValue`, `KiSystemCall6
 
 Emits `WIRE_REC_DXGK_HOOK` (type `0x69`) + `WIRE_REC_TAMPER(AC_TAMPER_REASON_DXGK)` on `BULK_DRIFT` or `JMP_ENTRY`. `MODULE_SHIFTED` and `NOT_LOADED` are informational events (no tamper).
 
+### 7.25 Deep hypervisor probes
+
+`hv_deep.c` goes after the hypervisors that `hv_probe` (timing + vendor leaf) does not catch: the ones that hide the HV bit, spoof CPUID, or virtualize only part of the machine. It runs every heartbeat at `PASSIVE_LEVEL` and emits `WIRE_REC_HV_DEEP` (`0x6A`). Each newly-set flag also produces one `WIRE_REC_TRUST_SIGNAL` under `AC_H_HVDEEP`.
+
+Always on (`AC_H_HVDEEP`):
+
+- **OSXSAVE coherence.** Silicon derives `CPUID.1:ECX.OSXSAVE` from `CR4.OSXSAVE` on every query. A VMM that serves a canned leaf 1 gets this wrong → `HVD_FLAG_OSXSAVE_MISMATCH`.
+- **XCR0 ⊆ leaf 0xD.** `xsetbv` faults on any component the CPU does not enumerate, so an XCR0 bit missing from `CPUID.(0xD,0).EDX:EAX` means leaf 0xD is being rewritten (typically to hide AVX-512) while the real XCR0 was left alone → `HVD_FLAG_XCR0_UNSUPPORTED`.
+- **Hidden vendor leaf.** With the HV bit clear, Intel answers `0x40000000` with the highest basic leaf and AMD answers zeros. A populated range that matches neither, with a plausible max-leaf in EAX, is a VMM that cleared the bit and forgot its own leaves → `HVD_FLAG_HIDDEN_HV_LEAF`.
+- **Cross-CPU consistency.** The ISA feature words (leaf 1 ECX/EDX, leaf 7 EBX/ECX/EDX, `0x80000001` ECX/EDX, HV vendor) are collected on every logical processor via group affinity and compared to the current one. APIC ids, cache topology and hybrid core type are excluded because they differ legitimately → `HVD_FLAG_CPU_MISMATCH` with `FirstMismatchCpu` and a per-leaf mask.
+
+Gated, **off by default** (`AC_H_HVTRAP`, see §17.8): these execute privileged sequences and should be canaried per OS build through a signed gate push before going wide.
+
+- **TF across a VM-exit (`AcTfCpuidProbe`).** `EFLAGS.TF` is armed with `popfq`, then `cpuid` executes. On bare metal, and under any VMM that handles pending debug exceptions correctly (Hyper-V included), the single-step `#DB` lands exactly on `AcTfCpuidExpected`. A VMM that emulates `cpuid` and forgets the pending trap either drops it (it surfaces one instruction later at `AcTfCpuidLate` → `TF_LATE`), loses it entirely (`TF_MISSING`), or delivers it on the wrong RIP (`TF_MISPLACED`). The trap is caught by a kernel SEH filter that records `ExceptionAddress`, clears TF in the context record, and returns `EXCEPTION_CONTINUE_EXECUTION`. The asm proc is `PROC FRAME` with `.pushreg rbx` so the dispatcher can walk out of it. The same trick can wrap `mov cr3` sites; here it is pointed at an instruction that always exits.
+- **`mov cr3` exit latency (`AcCr3ReloadTimed`).** A same-value CR3 reload with interrupts masked. Hyper-V runs with EPT and never intercepts CR3 loads, so on a clean box this costs a TLB flush. A VMM with CR3-load exiting (common in cheat hypervisors that track the game's address space) pays a full round trip. Flags: `CR3_SLOW` (≥ 1500 TSC absolute, or ≥ half a `cpuid` exit when an HV is visible) and `CR3_DRIFT` (> 4× the first-run baseline, i.e. a VMM that arrived after we did).
+
+### 7.26 Self-integrity and attested session key
+
+Anyone attacking us will diff our image on disk against memory to find what we check, and patch what they find. `self_integrity.c` makes our own code a monitored surface and, more importantly, ties it to the session.
+
+- **Layout capture (inside `DriverEntry`).** Every executable, non-discardable section is recorded (`INIT` is skipped because it is freed after `DriverEntry`), together with every `DIR64` fixup that lands inside one. The reloc directory is discardable too, so this has to happen before `DriverEntry` returns. Non-`DIR64` fixups in code set `ODD_RELOC`; more than 4096 set `RELOC_OVERFLOW`.
+- **Normalized hash.** Each section is copied and every fixup is rewritten to `value − ImageBase`, i.e. back to an RVA. `tools/self_hash.py` does the same from the file with the preferred base, so both sides agree wherever the loader mapped us. `image_hash = SHA-256("coreac-self-v1\0\0" || {rva, size, SHA-256(section')}*)`.
+- **Drift.** The baseline keeps a normalized copy of each section. A heartbeat mismatch reports the section, the first differing offset and 32 observed bytes, and raises `TAMPER(AC_TAMPER_REASON_SELF_TEXT)` once per distinct image hash. `AC_H_SELFINTG` ignores the gate like `AC_H_TAMPER`.
+- **Attested session key.** `attest = SHA-256("coreac-attest-v1" || image_hash || SafeBootMode u32 || KdAttached u8 || 3×00)`, where `KdAttached = KdDebuggerEnabled & ~KdDebuggerNotPresent`, computed arithmetically. It is recomputed live at every handshake and appended to the KDF input (§17.8). Nothing in the driver compares it to anything. The backend publishes the clean value for each build and the companion folds that value in. Patching out a debugger or safe-boot gate, or touching `.text`, changes the driver's digest, so the two keys silently disagree and no record ever opens. There is no `cmp` to NOP, because the verdict only exists as key material.
+
+```powershell
+python tools/self_hash.py build\Release\Core_ac.sys
+# section rva=0x001000 size=0x0164a6
+# dir64 fixups in code : 0
+# image hash           : <64 hex>
+# clean attest digest  : <64 hex>   ← publish this per build
+```
+
+Re-run it after every build: any code change moves both values.
+
+### 7.27 Code-integrity image verification callback
+
+`image_verify.c` registers `SeRegisterImageVerificationCallback(SeImageTypeDriver, Informational)`, resolved by export hash so builds without it still load and the name never appears in our import table. Code integrity calls it for every driver image it validates, *before* the image initializes. The call carries what `PsSetLoadImageNotifyRoutine` never sees: the authenticode image hash and algorithm, the signer certificate thumbprint and algorithm, the publisher and issuer names, CI's classification, and `BDCB_IMAGEFLAGS_FAILED_CODE_INTEGRITY`.
+
+Each call emits `WIRE_REC_IMAGE_VERIFY` (`0x6C`). `FAILED_CI` or a known-bad classification also raises a high-confidence trust signal. Thumbprints are the point of the module: they let the backend block a vulnerable driver *family* by signer, which survives the re-signing and rebuilds that defeat the file-hash list in §7.1.
+
+### 7.28 File-system minifilter
+
+`fs_filter.c` turns the driver into a minifilter in the FSFilter Activity Monitor band. `FsFilterPrepare` writes `Instances\DefaultInstance` and `Instances\Core_ac Instance\{Altitude=385201, Flags=0}` under the service key from `DriverEntry`. Without those keys `FltRegisterFilter` fails with `STATUS_OBJECT_NAME_NOT_FOUND`, which is what happens when a minifilter is loaded as a plain kernel service. **385201 is not a Microsoft-assigned altitude.** A production build needs an allocated one.
+
+Two user-mode operations are watched:
+
+- **Create with write intent** (write/append access, or a supersede/create/overwrite disposition) on a name ending in `.sys`. The raw `FileObject->FileName` is checked in pre-create, so normalization is only paid for candidates. The normalized name is resolved in post-create (`NEW_FILE` / `OVERWRITE` from `IoStatus.Information`).
+- **Rename to `.sys`** (`FileRenameInformation[Ex]`), which catches loaders and installers that write `x.tmp` / `x.dll_e` and rename. Both source and destination are reported.
+
+A target whose parent directory is `\Windows\System32\drivers\` sets `FILE_EVT_FLAG_DRIVERS_DIR` and raises a low-confidence trust signal. That directory is the staging step of nearly every BYOVD loader, and also of legitimate installers, so it is a signal and not a verdict. Events are de-duplicated on path + operation. There is no `FilterUnloadCallback`, so `fltmc unload` cannot detach the filter; teardown happens only through our `DriverUnload`.
+
 ---
 
 ## 8. Wire protocol
@@ -1015,6 +1086,15 @@ Payload types in this build:
 | `0x62` | `TPM_ATTEST`        | `WIRE_TPM_ATTEST_REPORT` |
 | `0x63` | `SUS_THREAD`        | `WIRE_SUS_THREAD` — suspicious thread in a protected game PID (suspended streak, unbacked `Win32StartAddress`) |
 | `0x64` | `VHD_MOUNT`         | `WIRE_VHD_MOUNT` — virtual-disk mount visible under `\Driver\vhdmp` / `storvsp` / `arcsas` (baseline or hot-plug) |
+| `0x65` | `HV_TIMING`         | `HV_PROBE_REPORT` |
+| `0x66` | `HWID_HISTORY`      | `WIRE_HWID_HISTORY` |
+| `0x67` | `TRUST_SIGNAL`      | `WIRE_TRUST_SIGNAL` (severity `1..3`, confidence `25..100`) |
+| `0x68` | `SSDT_HOOK`         | `WIRE_SSDT_HOOK` |
+| `0x69` | `DXGK_HOOK`         | `WIRE_DXGK_HOOK` |
+| `0x6A` | `HV_DEEP`           | `WIRE_HV_DEEP` — TF trap placement, CR3 / cpuid latency, CPUID↔CR4↔XCR0 coherence, cross-CPU mismatch (§7.25) |
+| `0x6B` | `SELF_INTEGRITY`    | `WIRE_SELF_INTEGRITY` — live / baseline image hash, attest digest, drift location (§7.26) |
+| `0x6C` | `IMAGE_VERIFY`      | `WIRE_IMAGE_VERIFY` — CI image hash, signer thumbprint, publisher / issuer (§7.27) |
+| `0x6D` | `FILE_EVENT`        | `WIRE_FILE_EVENT` — user-mode `.sys` create-for-write / rename (§7.28) |
 
 Tamper reason codes carried by `WIRE_TAMPER.Reason`:
 
@@ -1042,6 +1122,11 @@ Tamper reason codes carried by `WIRE_TAMPER.Reason`:
 | `0x1014` | `TPM_ATTEST`     | TPM absent, EK ReadPublic failed, props-only (no EK), or EK name / public hash drift between boot and heartbeat |
 | `0x1015` | `SUS_THREAD`     | Protected-PID thread whose `Win32StartAddress` / `StartAddress` is unbacked by any loaded module, or that stayed in `KWAIT_REASON Suspended` across ≥ 3 consecutive heartbeats |
 | `0x1016` | `VHD_MOUNT`      | A VHD / VHDX / Hyper-V storage PDO appeared under `\Driver\vhdmp` / `storvsp` / `arcsas` after the boot baseline |
+| `0x1017` | `SSDT`           | `KiSystemCall64` / KSDT / ServiceTable / hot `Nt*` prologue drift |
+| `0x1018` | `ANCHOR`         | `HandleMux` return site outside our image |
+| `0x1019` | `READINESS`      | Mux traffic before the readiness pair was armed |
+| `0x101A` | `DXGK`           | `dxgkrnl` bulk drift or jmp-shaped entry |
+| `0x101B` | `SELF_TEXT`      | Our own executable section drifted from the load-time baseline (locator = first drifted byte) |
 
 User mode drains the ring by issuing `IOCTL_AC_EVENT_POLL` with an output buffer; the driver copies as many whole records as fit and returns the byte count via `IoStatus.Information`.
 
@@ -1175,6 +1260,17 @@ Preprocessor flags:
 
 Link dependencies: `ntoskrnl.lib`, `hal.lib`, `ksecdd.lib`, `cng.lib`, `fltMgr.lib`.
 
+Release links with `/PDBALTPATH:%_PDB%`, so the CodeView record carries only `Core_ac.pdb` and not the build machine's directory layout. Earlier builds shipped the full `Z:\...` path, which leaks the build layout and project names to anyone reading the PE.
+
+Build-time tools:
+
+| Tool | Purpose |
+|---|---|
+| `tools/str_enc.py` | Emits encoded byte arrays + 64-bit seeds for `CoreStrDecodeA/W`. `--decode SEED BYTES` round-trips. |
+| `tools/self_hash.py` | Computes the normalized image hash and the clean attest digest the backend must publish per build (§7.26). |
+| `tools/backend_key.py` | Backend key generation and ticket / gate signing (§17.8). |
+| `tools/gen_byovd_list.py` | Regenerates the loldrivers arrays (§7.1). |
+
 The image is linked with `/INTEGRITYCHECK`. `PsSetCreateProcessNotifyRoutineEx` and `ObRegisterCallbacks` return `STATUS_ACCESS_DENIED` for an image without that flag, which would stop `CoreDeferredInit` at callback registration. The flag also means Windows refuses to load the driver unless it is signed, so the signing step in §12.1 is not optional.
 
 **Backend key.** `src/backend_pubkey.h` is compiled into the driver. The pair committed here is a public development key (see the notice at the top). Before building for anything other than local experiments:
@@ -1196,9 +1292,11 @@ That needs the `openssl` CLI on `PATH`. It writes a new private key to `keys/bac
 3. Install the service:
 
    ```powershell
-   sc.exe create CoreAc type= kernel binPath= C:\path\to\Core_ac.sys start= demand
+   sc.exe create CoreAc type= filesys binPath= C:\path\to\Core_ac.sys start= demand group= "FSFilter Activity Monitor" depend= FltMgr
    sc.exe start  CoreAc
    ```
+
+   `type= kernel` also works, because the driver writes its own `Instances` keys before `FltRegisterFilter`. Declaring it as a file-system filter just keeps the load order honest. If the minifilter fails to register, the rest of the driver comes up normally and §7.28 stays dark.
 
 4. The user-mode companion opens `\\.\CoreAC` and runs the handshake in §13 to bring the session up. Without a backend you can sign the ticket locally with `python tools/backend_key.py sign-ticket`.
 
@@ -1215,7 +1313,7 @@ The companion service is expected to:
 
 1. Open `\\.\CoreAC`.
 2. Issue `IOCTL_AC_BOOTSTRAP` and read the 32-byte challenge. Generate an ephemeral ECDH-P256 keypair, send `challenge` and the public key to the backend, and get back the ticket signature.
-3. Send `client_pub || ticket_sig` to `IOCTL_AC_KEY_EXCHANGE`, read the driver's public key, and derive the session key as described in §17.8. A challenge is good for one attempt; on failure start again from `IOCTL_AC_BOOTSTRAP`. From here on every mux request carries a sequence number that starts at 1 and only goes up, so issue mux calls from one thread or under one lock — a request that arrives after a higher-numbered one is rejected.
+3. Send `client_pub || ticket_sig` to `IOCTL_AC_KEY_EXCHANGE`, read the driver's public key, and derive the session key as described in §17.8. The KDF input includes the **clean attest digest for the exact driver build** (§7.26), which the backend hands out with the ticket. If the companion holds the wrong digest, or the driver is not clean, every mux record fails its tag. Treat that as "driver state unacceptable" and do not retry in a loop. A challenge is good for one attempt; on failure start again from `IOCTL_AC_BOOTSTRAP`. From here on every mux request carries a sequence number that starts at 1 and only goes up, so issue mux calls from one thread or under one lock — a request that arrives after a higher-numbered one is rejected.
 4. Issue `IOCTL_AC_PUSH_SESSION_UUID` with the match's GUID.
 5. Issue `IOCTL_AC_PUSH_PROCESS_PATH` with the game executable's path (wide-char, UTF-16, raw buffer — not a UNICODE_STRING). The driver tail-matches it case-insensitively against each new user-image load's `FullImageName`, so sending the bare filename (e.g. `cs2.exe`) or a full `\Device\HarddiskVolumeN\...\cs2.exe` both work. Push this **before** the game launches; the driver resolves the CR3 off the first matching image load and starts watching that PML4.
 6. Poll `IOCTL_AC_EVENT_POLL` on a cadence that keeps the ring from wrapping (10–30 Hz is comfortable for competitive sessions).
@@ -1383,45 +1481,43 @@ Cost paid: one PE-export walk at boot, six comparisons per export entry, and a `
 
 ### 17.6 Descriptor-encoded import table
 
-The hash-based resolver (§17.5) stops the drive-by `strings | grep` pass, but the resolved pointers still land in `.data` as a flat table of plaintext function addresses. A scanner that learns to dump `.data` and look for 22 consecutive 8-byte values with the high bits set to the kernel pattern can rebuild our import table trivially. The descriptor-encoded form closes that observation path.
+The hash-based resolver (§17.5) stops the drive-by `strings | grep` pass, but the resolved pointers still have to live somewhere. The first version stored them as `{ ptr ^ key, key, BootCookie ^ idx }`. That put the key next to the value it protected, so one read of `.data` decoded the whole table and the third field leaked the boot cookie. Decoded kernel pointers then fall to a simple attack: for each stored pointer, subtract every known export RVA and keep the candidates that agree on a single `ntoskrnl` base, which names the whole table.
 
-Every resolved API is stored as a 24-byte row:
+The current row stores no key:
 
 ```c
 typedef struct _AC_IMPORT_DESC {
-    ULONG64 EncodedPtr;    // real_ptr ^ XorKey
-    ULONG64 XorKey;        // per-entry key
-    ULONG64 Reserved;      // boot cookie ^ idx — makes row shape non-uniform
+    ULONG64 EncodedPtr;    // real_ptr ^ splitmix64(Salt ^ g_AcImportSecret ^ &row)
+    ULONG64 Salt;          // per-row CNG random
+    ULONG64 Decoy;         // per-row CNG random, never read
 } AC_IMPORT_DESC;
 ```
 
-The per-entry key is derived from four independent bit-sources mixed together:
+- `g_AcImportSecret` is 64 CNG-random bits per boot. It lives in a `.data$zz` subsection, so the linker places it at the far end of `.data`, away from the rows.
+- Mixing in the row's own address means two rows that resolve the same API still encode differently, and a row copied elsewhere does not decode.
+- `Decoy` gives every row the same "three random qwords" shape, so the encoded pointer column cannot be picked out by entropy.
 
-```c
-key = BootCookie
-    ^ FnvHash(exportName)
-    ^ (idx * 0x9E3779B97F4A7C15ULL)   // golden ratio multiplier
-    ^ (__rdtsc() & 0xFFFFFFFFULL);    // per-resolution timestamp low 32
-```
-
-Two consequences:
-
-- **Two boots of the same build produce completely different encoded tables.** The boot cookie, the `rdtsc` low bits, and the loader's ASLR slide for `ntoskrnl` all change per boot, and the key mixes two of those directly while the encoded pointer mixes the third. A diff of `.data` between two captures of the same image shows every row changed.
-- **A static scanner cannot enumerate our imports from `.data` alone.** Without knowing the per-entry key, the encoded pointers look like random 64-bit garbage. Learning one key doesn't help with the next — they're independently derived.
-
-Decoding happens in `.text` through a short asm stub in `ac_asm.asm`:
+The key exists only in `rax`, for the length of the stub:
 
 ```asm
 AcResolveImportA PROC
+    mov     ecx, ecx                    ; idx is a ULONG; upper rcx is undefined
     lea     r10, [g_AcImports]
-    lea     r11, [rcx + rcx*2]          ; idx * 3 (24-byte stride / 8)
-    mov     rax, qword ptr [r10 + r11*8 + 0]   ; EncodedPtr
-    xor     rax, qword ptr [r10 + r11*8 + 8]   ; XorKey
+    lea     r11, [rcx + rcx*2]
+    lea     r10, [r10 + r11*8]          ; row
+    mov     rax, qword ptr [r10 + 8]    ; salt
+    xor     rax, qword ptr [g_AcImportSecret]
+    xor     rax, r10
+    ; splitmix64 finalizer (30/27/31, 0xbf58476d1ce4e5b9, 0x94d049bb133111eb)
+    ...
+    xor     rax, qword ptr [r10]        ; encoded ptr
     ret
 AcResolveImportA ENDP
 ```
 
-Keeping the decode in `.text` as a dedicated stub (rather than inlined into every caller) means the XOR-decode pattern lives in exactly one place that a signature scanner can learn — and even once learned, all it tells the scanner is "this driver has a descriptor-resolved import table", not where any specific API is. The call-site cost over the previous flat-pointer design is one `call` + one `ret` per import call; measured overhead is zero in practice because every `AcXxx` target is itself a kernel function that takes far longer than a thunk.
+`ImportRowKey()` in `imports_hash.c` is the C mirror used at install time. The two must stay identical. The `mov ecx, ecx` also fixes a latent bug in the previous stub, which indexed with the full `rcx` even though the argument is 32-bit.
+
+The stub's shape is still a signature, and anyone who reverses it can decode the table. What it removes is the *static* path: a `.data` dump alone, without the secret and the derivation, yields nothing to export-match against.
 
 The accessor `AcResolveImport(idx)` is a `__forceinline` wrapper over `AcResolveImportA`, so the 93 call sites in the driver didn't change — `AcMmCopyMemory(...)` still reads as a plain function-pointer call at the source level.
 
@@ -1474,7 +1570,7 @@ companion                         driver                          backend
 - The challenge is 32 random bytes, replaced by every `IOCTL_AC_BOOTSTRAP` and consumed by the next `IOCTL_AC_KEY_EXCHANGE` whether or not it succeeds. A ticket is therefore good for one attempt against one challenge, and every session needs the backend to take part.
 - The ticket message is the 12 ASCII bytes `coreac-kx-v1`, then the challenge, then `client_pub` (`X || Y`): 108 bytes.
 - The driver's key pair is generated per handshake and destroyed before `CryptoHandshake` returns.
-- Session key: `K = SHA-256("coreac-session-v1" || Z || client_pub || server_pub || pid)`, where `Z` is the ECDH shared secret (the X coordinate, 32 bytes big-endian, as hashed by CNG's `BCRYPT_KDF_HASH`) and `pid` is the calling process ID as a 32-bit little-endian integer. `K` is the AES-256-GCM key for every mux record.
+- Session key: `K = SHA-256("coreac-session-v2" || Z || client_pub || server_pub || pid || attest)`, where `Z` is the ECDH shared secret (the X coordinate, 32 bytes big-endian, as hashed by CNG's `BCRYPT_KDF_HASH`), `pid` is the calling process ID as a 32-bit little-endian integer, and `attest` is the 32-byte digest from §7.26. The driver computes `attest` live; the companion uses the clean value the backend published for that build (`tools/self_hash.py`). `K` is the AES-256-GCM key for every mux record. The label moved from `v1` to `v2` with the attest field, so an old companion fails cleanly instead of deriving a near-miss key.
 - Session binding: `B = SHA-256(client_pub || server_pub)`. Both sides can compute it; it identifies the session in signed gate pushes.
 - A successful handshake replaces any existing session. The session ends when its owner process exits (§17.3).
 
@@ -1493,7 +1589,11 @@ struct AC_GATE_PUSH {              // 104 bytes
 
 The signed message is the 14 ASCII bytes `coreac-gate-v1`, then the session binding `B`, then the first 40 bytes of the push (`Magic`, `Epoch`, `Flags`). Because `B` is in the message, a push signed for one session is rejected in every other one, including after a driver reload when the epoch counter starts over. Holding a session is not enough to change the gate: the companion only relays what the backend signed.
 
-`AC_H_TAMPER` and `AC_H_HEARTBEAT` ignore the gate entirely and always run. Those two are how the backend learns that the driver is alive and unmodified, so no push can turn them off.
+`AC_H_TAMPER`, `AC_H_HEARTBEAT` and `AC_H_SELFINTG` ignore the gate entirely and always run. Those are how the backend learns that the driver is alive and unmodified, so no push can turn them off.
+
+The opposite exception also exists: handlers in `kDefaultOff` (`handler_gate.c`, currently only `AC_H_HVTRAP`) start **disabled**, both before the gate is initialised and in the initial flag set. They run privileged trap / CR3 sequences and are turned on with a signed push once they have been canaried on a given OS build.
+
+New handler ids in this build: `AC_H_HVDEEP 0x1E`, `AC_H_HVTRAP 0x1F`, `AC_H_IMGVERIFY 0x20`, `AC_H_SELFINTG 0x21`, `AC_H_FSFILTER 0x22`. None of them collide under `AC_GATE_BIT_INDEX`.
 
 **Mux records.** Requests and responses are sealed with `K` under these rules:
 

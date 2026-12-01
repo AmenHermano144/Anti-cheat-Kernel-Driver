@@ -1,8 +1,9 @@
 #include "env_checks.h"
 #include "imports.h"
+#include "imports_hash.h"
 #include "strings.h"
 
-extern ULONG InitSafeBootMode;
+#define ENV_HASH_InitSafeBootMode   0x8D7DAA96BD9F0041ULL
 
 NTSTATUS EnvRunBootGates(VOID)
 {
@@ -15,11 +16,16 @@ NTSTATUS EnvRunBootGates(VOID)
     return STATUS_SUCCESS;
 }
 
+PULONG EnvSafeBootModePtr(VOID)
+{
+    // export-dir walk by hash instead of MmGetSystemRoutineAddress: no name
+    // string in the image and nothing to breakpoint on the nt gateway.
+    return (PULONG)AcImportsResolveNtExportByHash(ENV_HASH_InitSafeBootMode);
+}
+
 BOOLEAN EnvIsSafeBoot(VOID)
 {
-    UNICODE_STRING name;
-    RtlInitUnicodeString(&name, L"InitSafeBootMode");
-    PULONG p = (PULONG)MmGetSystemRoutineAddress(&name);
+    PULONG p = EnvSafeBootModePtr();
     if (!p) return FALSE;
     return (*p != 0);
 }

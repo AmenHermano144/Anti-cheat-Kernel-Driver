@@ -46,6 +46,10 @@
 #define WIRE_REC_TRUST_SIGNAL   0x67
 #define WIRE_REC_SSDT_HOOK      0x68
 #define WIRE_REC_DXGK_HOOK      0x69
+#define WIRE_REC_HV_DEEP        0x6A
+#define WIRE_REC_SELF_INTEGRITY 0x6B
+#define WIRE_REC_IMAGE_VERIFY   0x6C
+#define WIRE_REC_FILE_EVENT     0x6D
 #define WIRE_REC_TEARDOWN       0x02
 
 #define MP_VERDICT_WAITING      0
@@ -105,6 +109,10 @@
 #define TRUST_CONFIDENCE_MEDIUM       50
 #define TRUST_CONFIDENCE_HIGH         75
 #define TRUST_CONFIDENCE_CERTAIN     100
+
+#define TRUST_SEVERITY_LOW            1
+#define TRUST_SEVERITY_MEDIUM         2
+#define TRUST_SEVERITY_HIGH           3
 
 #pragma pack(push, 1)
 typedef struct _WIRE_TRUST_SIGNAL
@@ -396,11 +404,16 @@ typedef struct _WIRE_SECUREBOOT_REPORT
     UCHAR   Pcr14Valid;
     UCHAR   Pcr7AllZero;
     UCHAR   Pcr7Drift;
-    UCHAR   Reserved[3];
+    UCHAR   KuserEnabled;
+    UCHAR   PolicyReadable;
+    UCHAR   Reserved;
     UCHAR   Pcr0Sha256[32];
     UCHAR   Pcr7Sha256[32];
     UCHAR   Pcr14Sha256[32];
     UCHAR   Pcr7Baseline[32];
+    ULONG   PolicyVersion;
+    ULONG   PolicyOptions;
+    GUID    PolicyPublisher;
 } WIRE_SECUREBOOT_REPORT, *PWIRE_SECUREBOOT_REPORT;
 
 typedef struct _WIRE_HVCI_REPORT
@@ -606,4 +619,123 @@ typedef struct _WIRE_DXGK_HOOK
     UCHAR   BulkObservedHash[32];
     UCHAR   EntryObservedBytes[32];
 } WIRE_DXGK_HOOK, *PWIRE_DXGK_HOOK;
+
+#define HVD_FLAG_TF_MISSING           0x00000001
+#define HVD_FLAG_TF_LATE              0x00000002
+#define HVD_FLAG_TF_MISPLACED         0x00000004
+#define HVD_FLAG_TF_MULTI             0x00000008
+#define HVD_FLAG_TF_FAULTED           0x00000010
+#define HVD_FLAG_CR3_SLOW             0x00000020
+#define HVD_FLAG_CR3_DRIFT            0x00000040
+#define HVD_FLAG_OSXSAVE_MISMATCH     0x00000080
+#define HVD_FLAG_XCR0_UNSUPPORTED     0x00000100
+#define HVD_FLAG_HIDDEN_HV_LEAF       0x00000200
+#define HVD_FLAG_CPU_MISMATCH         0x00000400
+#define HVD_FLAG_TRAP_SKIPPED         0x00010000
+
+#define HVD_MISMATCH_LEAF1            0x00000001
+#define HVD_MISMATCH_LEAF7            0x00000002
+#define HVD_MISMATCH_EXT1             0x00000004
+#define HVD_MISMATCH_HV               0x00000008
+
+typedef struct _WIRE_HV_DEEP
+{
+    ULONG   Flags;
+    ULONG   Epoch;
+    ULONG64 BootCookie;
+
+    ULONG   TfTrapCount;
+    ULONG   Reserved0;
+    LONG64  TfFirstRipDelta;
+
+    ULONG64 Cr3MinTsc;
+    ULONG64 Cr3BaselineTsc;
+    ULONG64 CpuidMinTsc;
+
+    ULONG   MaxBasicLeaf;
+    ULONG   Leaf1Ecx;
+    ULONG   Leaf1Edx;
+    ULONG   Leaf7Ebx;
+    ULONG   Leaf7Ecx;
+    ULONG   Leaf7Edx;
+    ULONG   LeafDEax;
+    ULONG   LeafDEdx;
+    ULONG64 Cr4;
+    ULONG64 Xcr0;
+    ULONG   HvLeafRegs[4];
+
+    ULONG   CpuCount;
+    ULONG   MismatchCount;
+    ULONG   FirstMismatchCpu;
+    ULONG   MismatchLeafMask;
+} WIRE_HV_DEEP, *PWIRE_HV_DEEP;
+
+#define SELF_INTG_FLAG_DRIFT          0x00000001
+#define SELF_INTG_FLAG_LAYOUT_FAILED  0x00000002
+#define SELF_INTG_FLAG_NO_RELOC_DIR   0x00000004
+#define SELF_INTG_FLAG_ODD_RELOC      0x00000008
+#define SELF_INTG_FLAG_RELOC_OVERFLOW 0x00000010
+
+typedef struct _WIRE_SELF_INTEGRITY
+{
+    ULONG   Flags;
+    ULONG   SectionCount;
+    ULONG   RelocCount;
+    ULONG   DriftSection;
+    ULONG   DriftOffset;
+    ULONG   Reserved;
+    UCHAR   ImageHash[32];
+    UCHAR   BaselineHash[32];
+    UCHAR   AttestDigest[32];
+    UCHAR   DriftBytes[32];
+} WIRE_SELF_INTEGRITY, *PWIRE_SELF_INTEGRITY;
+
+#define IMGV_FLAG_FAILED_CI           0x00000001
+#define IMGV_FLAG_UNSIGNED            0x00000002
+#define IMGV_FLAG_KNOWN_BAD           0x00000004
+#define IMGV_FLAG_TRUNCATED           0x00000008
+
+typedef struct _WIRE_IMAGE_VERIFY
+{
+    ULONG   ImageType;
+    ULONG   Classification;
+    ULONG   ImageFlags;
+    ULONG   Flags;
+    ULONG   ImageHashAlgorithm;
+    ULONG   ThumbprintHashAlgorithm;
+    USHORT  ImageHashLen;
+    USHORT  ThumbprintLen;
+    USHORT  ImageNameLen;
+    USHORT  PublisherLen;
+    USHORT  IssuerLen;
+    USHORT  Reserved;
+    UCHAR   ImageHash[64];
+    UCHAR   Thumbprint[64];
+    WCHAR   ImageName[260];
+    WCHAR   Publisher[128];
+    WCHAR   Issuer[128];
+} WIRE_IMAGE_VERIFY, *PWIRE_IMAGE_VERIFY;
+
+#define FILE_EVT_OP_CREATE_WRITE      1
+#define FILE_EVT_OP_RENAME_TO         2
+
+#define FILE_EVT_FLAG_DRIVER_EXT      0x00000001
+#define FILE_EVT_FLAG_DRIVERS_DIR     0x00000002
+#define FILE_EVT_FLAG_NEW_FILE        0x00000004
+#define FILE_EVT_FLAG_OVERWRITE       0x00000008
+
+typedef struct _WIRE_FILE_EVENT
+{
+    ULONG64 ProcessId;
+    ULONG64 ThreadId;
+    ULONG   Operation;
+    ULONG   Flags;
+    ULONG   CreateDisposition;
+    ULONG   DesiredAccess;
+    USHORT  PathLen;
+    USHORT  SourcePathLen;
+    WCHAR   Path[260];
+    WCHAR   SourcePath[260];
+    UCHAR   ProcessImageName[16];
+} WIRE_FILE_EVENT, *PWIRE_FILE_EVENT;
 #pragma pack(pop)

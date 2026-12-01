@@ -22,16 +22,26 @@ static const UCHAR g_GateLabel[14] = { 'c','o','r','e','a','c','-','g','a','t','
 
 static AC_GATE_STATE g_Gate;
 
-static VOID HandlerGateSetAllOn(UCHAR flags[AC_GATE_FLAG_BYTES])
+// handlers that run privileged sequences which have to be canaried per os
+// build first. they stay dark until a signed push turns them on.
+static const AC_HANDLER_ID kDefaultOff[] = { AC_H_HVTRAP };
+
+static VOID HandlerGateSetDefaults(UCHAR flags[AC_GATE_FLAG_BYTES])
 {
     for (ULONG i = 0; i < AC_GATE_FLAG_BYTES; i++) flags[i] = 0xFF;
+
+    for (ULONG i = 0; i < ARRAYSIZE(kDefaultOff); i++)
+    {
+        UCHAR bit = AC_GATE_BIT_INDEX(kDefaultOff[i]);
+        flags[bit >> 3] &= (UCHAR)~(1u << (bit & 7));
+    }
 }
 
 NTSTATUS HandlerGateInit(VOID)
 {
     RtlZeroMemory(&g_Gate, sizeof(g_Gate));
     KeInitializeSpinLock(&g_Gate.Lock);
-    HandlerGateSetAllOn(g_Gate.Flags);
+    HandlerGateSetDefaults(g_Gate.Flags);
     g_Gate.Epoch = 1;
     InterlockedExchange(&g_Gate.Ready, 1);
     return STATUS_SUCCESS;
@@ -44,11 +54,16 @@ VOID HandlerGateShutdown(VOID)
 
 BOOLEAN HandlerGateAllowed(AC_HANDLER_ID id)
 {
-    // the gate tunes noisy modules, it is not an off switch: these two are how
+    // the gate tunes noisy modules, it is not an off switch: these are how
     // the backend knows the driver is still alive and unpatched.
-    if (id == AC_H_TAMPER || id == AC_H_HEARTBEAT) return TRUE;
+    if (id == AC_H_TAMPER || id == AC_H_HEARTBEAT || id == AC_H_SELFINTG) return TRUE;
 
-    if (!InterlockedCompareExchange(&g_Gate.Ready, 0, 0)) return TRUE;
+    if (!InterlockedCompareExchange(&g_Gate.Ready, 0, 0))
+    {
+        for (ULONG i = 0; i < ARRAYSIZE(kDefaultOff); i++)
+            if (kDefaultOff[i] == id) return FALSE;
+        return TRUE;
+    }
     if ((ULONG)id >= AC_HANDLER_COUNT) return TRUE;
 
     UCHAR bit = AC_GATE_BIT_INDEX(id);

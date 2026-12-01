@@ -46,3 +46,4 @@ BOOLEAN  AcTamperDrainNmiFlags(ULONG *outReason, ULONG64 *outObserved);
 #define AC_TAMPER_REASON_ANCHOR          0x1018
 #define AC_TAMPER_REASON_READINESS       0x1019
 #define AC_TAMPER_REASON_DXGK            0x101A
+#define AC_TAMPER_REASON_SELF_TEXT       0x101B

@@ -103,20 +103,19 @@ typedef NTSTATUS (NTAPI *PFN_ZwQueryValueKey)(
     ULONG                        Length,
     PULONG                       ResultLength);
 
-// descriptor-based import resolution. the flat pointer table we used to ship
-// had every AcXxx = resolved_addr sitting in .data, where any scanner that
-// knew what to look for would find our full list instantly. this layout —
-// a row of { byte index, qword xor_key, qword encoded_ptr } rewritten at
-// every boot — makes a static .data scan after the fact useless for
-// recovering the live pointers. the public interface stays identical
-// (AcMmCopyMemory(...) still looks like a function pointer call at every
-// call site): one 24-byte descriptor per api with a per-entry xor key, and
-// a single accessor that xors on demand right before the indirect call.
+// descriptor-based import resolution. no plaintext pointer and no key ever
+// sits in .data: each row holds { encoded_ptr, salt, decoy } and the key is
+// recomputed on every call as splitmix64(salt ^ g_AcImportSecret ^ &row).
+// the earlier layout stored the xor key right next to the encoded pointer,
+// so one read of the table decoded everything, and decoded pointers fall to
+// the "stored ptr - export rva == same nt base" matching trick that names
+// the whole table. the secret lives in its own .data$
+// subsection so it lands at the far end of .data from the rows.
 typedef struct _AC_IMPORT_DESC
 {
     ULONG64 EncodedPtr;
-    ULONG64 XorKey;
-    ULONG64 Reserved;
+    ULONG64 Salt;
+    ULONG64 Decoy;
 } AC_IMPORT_DESC, *PAC_IMPORT_DESC;
 
 typedef enum _AC_IMPORT_IDX
@@ -152,6 +151,7 @@ typedef enum _AC_IMPORT_IDX
 } AC_IMPORT_IDX;
 
 extern AC_IMPORT_DESC g_AcImports[AC_IMP_COUNT];
+extern ULONG64        g_AcImportSecret;
 
 // thunk lives in ac_asm.asm. forwarding through an external call keeps the
 // xor-decode sequence in one .text location instead of being inlined into

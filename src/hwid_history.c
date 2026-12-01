@@ -3,27 +3,40 @@
 #include "imports_hash.h"
 #include "strings.h"
 
-#define HIST_XOR 0x7Fu
+typedef struct _HIST_ENC_NAME
+{
+    const UCHAR *Data;
+    SIZE_T       Len;
+    ULONG64      Seed;
+} HIST_ENC_NAME;
 
+// \Registry\Machine\SYSTEM\CurrentControlSet\Services\Core_ac\Hwid
 static const UCHAR kEncRegPath[] = {
-    0x5C^0x7F,0x52^0x7F,0x65^0x7F,0x67^0x7F,0x69^0x7F,0x73^0x7F,0x74^0x7F,0x72^0x7F,0x79^0x7F,
-    0x5C^0x7F,0x4D^0x7F,0x61^0x7F,0x63^0x7F,0x68^0x7F,0x69^0x7F,0x6E^0x7F,0x65^0x7F,
-    0x5C^0x7F,0x53^0x7F,0x59^0x7F,0x53^0x7F,0x54^0x7F,0x45^0x7F,0x4D^0x7F,
-    0x5C^0x7F,0x43^0x7F,0x75^0x7F,0x72^0x7F,0x72^0x7F,0x65^0x7F,0x6E^0x7F,0x74^0x7F,
-    0x43^0x7F,0x6F^0x7F,0x6E^0x7F,0x74^0x7F,0x72^0x7F,0x6F^0x7F,0x6C^0x7F,0x53^0x7F,0x65^0x7F,0x74^0x7F,
-    0x5C^0x7F,0x53^0x7F,0x65^0x7F,0x72^0x7F,0x76^0x7F,0x69^0x7F,0x63^0x7F,0x65^0x7F,0x73^0x7F,
-    0x5C^0x7F,0x43^0x7F,0x6F^0x7F,0x72^0x7F,0x65^0x7F,0x5F^0x7F,0x61^0x7F,0x63^0x7F,
-    0x5C^0x7F,0x48^0x7F,0x77^0x7F,0x69^0x7F,0x64^0x7F
+    0xDB, 0xD4, 0x29, 0x9D, 0x20, 0x01, 0xEF, 0x1E, 0xEC, 0xB8, 0x8D, 0x78,
+    0x5B, 0xCF, 0x2D, 0x59, 0xB8, 0x74, 0x24, 0xB3, 0xAB, 0x9F, 0x11, 0x0B,
+    0x9B, 0xD2, 0xC4, 0xE1, 0xD8, 0x0E, 0xD7, 0xC3, 0x10, 0xFA, 0x69, 0x21,
+    0x01, 0x8D, 0x04, 0xB0, 0x43, 0x1F, 0x63, 0xB4, 0x4C, 0x05, 0x57, 0x0A,
+    0xDE, 0x11, 0x50, 0xAE, 0x2D, 0x65, 0xA9, 0xC1, 0x69, 0x37, 0x22, 0x46,
+    0xBB, 0x3C, 0x1F, 0xA8
 };
+#define kSeedRegPath 0x666A077C91D759A3ULL
+
+// SmbiosPrior
 static const UCHAR kEncPrior[] = {
-    0x53^0x7F,0x6D^0x7F,0x62^0x7F,0x69^0x7F,0x6F^0x7F,0x73^0x7F,0x50^0x7F,0x72^0x7F,0x69^0x7F,0x6F^0x7F,0x72^0x7F
+    0x93, 0x74, 0x3B, 0x5D, 0xD3, 0xEA, 0xA6, 0xE7, 0x54, 0x65, 0xA5
 };
+// SmbiosEpoch
 static const UCHAR kEncEpoch[] = {
-    0x53^0x7F,0x6D^0x7F,0x62^0x7F,0x69^0x7F,0x6F^0x7F,0x73^0x7F,0x45^0x7F,0x70^0x7F,0x6F^0x7F,0x63^0x7F,0x68^0x7F
+    0x6D, 0xA1, 0x66, 0x83, 0xE5, 0x69, 0x8E, 0xA6, 0xB1, 0x70, 0xF0
 };
+// SmbiosBoots
 static const UCHAR kEncBoots[] = {
-    0x53^0x7F,0x6D^0x7F,0x62^0x7F,0x69^0x7F,0x6F^0x7F,0x73^0x7F,0x42^0x7F,0x6F^0x7F,0x6F^0x7F,0x74^0x7F,0x73^0x7F
+    0x3D, 0xA3, 0xB0, 0x4A, 0x83, 0x52, 0x86, 0x48, 0x36, 0xE5, 0x83
 };
+
+static const HIST_ENC_NAME kNamePrior = { kEncPrior, sizeof(kEncPrior), 0x5684E3B43450212BULL };
+static const HIST_ENC_NAME kNameEpoch = { kEncEpoch, sizeof(kEncEpoch), 0xD66A22B874A166EFULL };
+static const HIST_ENC_NAME kNameBoots = { kEncBoots, sizeof(kEncBoots), 0x01506D8F3EEF8F7AULL };
 
 static ULONG64 HwidFingerprint(const SMBIOS_PARSED *p)
 {
@@ -40,7 +53,7 @@ static NTSTATUS OpenOrCreate(PHANDLE outKey)
     if (!AcZwOpenKey || !AcZwCreateKey) return STATUS_NOT_FOUND;
 
     WCHAR pathBuf[96];
-    CoreStrDecodeW(kEncRegPath, sizeof(kEncRegPath), HIST_XOR, pathBuf, ARRAYSIZE(pathBuf));
+    CoreStrDecodeW(kEncRegPath, sizeof(kEncRegPath), kSeedRegPath, pathBuf, ARRAYSIZE(pathBuf));
 
     UNICODE_STRING path;
     RtlInitUnicodeString(&path, pathBuf);
@@ -58,12 +71,12 @@ static NTSTATUS OpenOrCreate(PHANDLE outKey)
                          REG_OPTION_NON_VOLATILE, &disp);
 }
 
-static NTSTATUS ReadQword(HANDLE key, const UCHAR *enc, SIZE_T encLen, ULONG64 *out)
+static NTSTATUS ReadQword(HANDLE key, const HIST_ENC_NAME *enc, ULONG64 *out)
 {
     if (!AcZwQueryValueKey) return STATUS_NOT_FOUND;
 
     WCHAR name[32];
-    CoreStrDecodeW(enc, encLen, HIST_XOR, name, ARRAYSIZE(name));
+    CoreStrDecodeW(enc->Data, enc->Len, enc->Seed, name, ARRAYSIZE(name));
 
     UNICODE_STRING vn;
     RtlInitUnicodeString(&vn, name);
@@ -82,12 +95,12 @@ static NTSTATUS ReadQword(HANDLE key, const UCHAR *enc, SIZE_T encLen, ULONG64 *
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS ReadDword(HANDLE key, const UCHAR *enc, SIZE_T encLen, ULONG *out)
+static NTSTATUS ReadDword(HANDLE key, const HIST_ENC_NAME *enc, ULONG *out)
 {
     if (!AcZwQueryValueKey) return STATUS_NOT_FOUND;
 
     WCHAR name[32];
-    CoreStrDecodeW(enc, encLen, HIST_XOR, name, ARRAYSIZE(name));
+    CoreStrDecodeW(enc->Data, enc->Len, enc->Seed, name, ARRAYSIZE(name));
 
     UNICODE_STRING vn;
     RtlInitUnicodeString(&vn, name);
@@ -106,24 +119,24 @@ static NTSTATUS ReadDword(HANDLE key, const UCHAR *enc, SIZE_T encLen, ULONG *ou
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS WriteQword(HANDLE key, const UCHAR *enc, SIZE_T encLen, ULONG64 v)
+static NTSTATUS WriteQword(HANDLE key, const HIST_ENC_NAME *enc, ULONG64 v)
 {
     if (!AcZwSetValueKey) return STATUS_NOT_FOUND;
 
     WCHAR name[32];
-    CoreStrDecodeW(enc, encLen, HIST_XOR, name, ARRAYSIZE(name));
+    CoreStrDecodeW(enc->Data, enc->Len, enc->Seed, name, ARRAYSIZE(name));
 
     UNICODE_STRING vn;
     RtlInitUnicodeString(&vn, name);
     return AcZwSetValueKey(key, &vn, 0, REG_QWORD, &v, sizeof(v));
 }
 
-static NTSTATUS WriteDword(HANDLE key, const UCHAR *enc, SIZE_T encLen, ULONG v)
+static NTSTATUS WriteDword(HANDLE key, const HIST_ENC_NAME *enc, ULONG v)
 {
     if (!AcZwSetValueKey) return STATUS_NOT_FOUND;
 
     WCHAR name[32];
-    CoreStrDecodeW(enc, encLen, HIST_XOR, name, ARRAYSIZE(name));
+    CoreStrDecodeW(enc->Data, enc->Len, enc->Seed, name, ARRAYSIZE(name));
 
     UNICODE_STRING vn;
     RtlInitUnicodeString(&vn, name);
@@ -150,9 +163,9 @@ NTSTATUS HwidHistoryEvaluate(const SMBIOS_PARSED *parsed, PWIRE_HWID_HISTORY out
     ULONG   boots = 0;
     ULONG   epoch = 0;
 
-    NTSTATUS sp = ReadQword(key, kEncPrior, sizeof(kEncPrior), &prior);
-    (VOID)ReadDword(key, kEncBoots, sizeof(kEncBoots), &boots);
-    (VOID)ReadDword(key, kEncEpoch, sizeof(kEncEpoch), &epoch);
+    NTSTATUS sp = ReadQword(key, &kNamePrior, &prior);
+    (VOID)ReadDword(key, &kNameBoots, &boots);
+    (VOID)ReadDword(key, &kNameEpoch, &epoch);
 
     if (!NT_SUCCESS(sp))
     {
@@ -161,9 +174,9 @@ NTSTATUS HwidHistoryEvaluate(const SMBIOS_PARSED *parsed, PWIRE_HWID_HISTORY out
         out->BootsSinceChange = 0;
         out->PriorSeenEpoch   = 0;
 
-        (VOID)WriteQword(key, kEncPrior, sizeof(kEncPrior), out->CurrentFingerprint);
-        (VOID)WriteDword(key, kEncBoots, sizeof(kEncBoots), 1);
-        (VOID)WriteDword(key, kEncEpoch, sizeof(kEncEpoch), 1);
+        (VOID)WriteQword(key, &kNamePrior, out->CurrentFingerprint);
+        (VOID)WriteDword(key, &kNameBoots, 1);
+        (VOID)WriteDword(key, &kNameEpoch, 1);
     }
     else
     {
@@ -175,14 +188,14 @@ NTSTATUS HwidHistoryEvaluate(const SMBIOS_PARSED *parsed, PWIRE_HWID_HISTORY out
             out->Flags |= HWID_HISTORY_FLAG_CHANGED;
             out->BootsSinceChange = 0;
 
-            (VOID)WriteQword(key, kEncPrior, sizeof(kEncPrior), out->CurrentFingerprint);
-            (VOID)WriteDword(key, kEncBoots, sizeof(kEncBoots), 1);
-            (VOID)WriteDword(key, kEncEpoch, sizeof(kEncEpoch), epoch + 1);
+            (VOID)WriteQword(key, &kNamePrior, out->CurrentFingerprint);
+            (VOID)WriteDword(key, &kNameBoots, 1);
+            (VOID)WriteDword(key, &kNameEpoch, epoch + 1);
         }
         else
         {
             out->BootsSinceChange = boots + 1;
-            (VOID)WriteDword(key, kEncBoots, sizeof(kEncBoots), boots + 1);
+            (VOID)WriteDword(key, &kNameBoots, boots + 1);
         }
     }
 

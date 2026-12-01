@@ -34,6 +34,11 @@ typedef enum _AC_HANDLER_ID
     AC_H_SIGNATURES    = 0x1B,
     AC_H_SSDT          = 0x1C,
     AC_H_DXGK          = 0x1D,
+    AC_H_HVDEEP        = 0x1E,
+    AC_H_HVTRAP        = 0x1F,
+    AC_H_IMGVERIFY     = 0x20,
+    AC_H_SELFINTG      = 0x21,
+    AC_H_FSFILTER      = 0x22,
 
     AC_HANDLER_COUNT   = 0x40,
 } AC_HANDLER_ID;
