@@ -62,7 +62,6 @@ static const CHAR *g_ByovdManualSubstrings[] =
     "asusnbfnctrl",
     "cmdrv",
     "cmdhlp",
-    "faceit",
     "amdryzenmasterdriver",
     "zemana",
     "intelephysicaldriver",
@@ -117,11 +116,64 @@ static BOOLEAN WideContainsAnsiLower(const WCHAR *haystack, SIZE_T hLen, const C
     return FALSE;
 }
 
+static BOOLEAN WideEqualsAnsiLower(const WCHAR *s, SIZE_T sLen, const CHAR *needle)
+{
+    SIZE_T nLen = CoreStrLenA(needle);
+    if (nLen != sLen) return FALSE;
+    for (SIZE_T i = 0; i < nLen; i++)
+    {
+        WCHAR c = s[i];
+        if (c >= L'A' && c <= L'Z') c = (WCHAR)(c + 32);
+        if ((CHAR)c != needle[i]) return FALSE;
+    }
+    return TRUE;
+}
+
+// matching against the whole path let "nal" or "ene" fire on any directory
+// or file containing them (internal, generic, ...). scope to the file name,
+// and require an exact base-name hit for the very short entries.
+static VOID SplitFileName(const WCHAR *buf, SIZE_T wlen, const WCHAR **outName, SIZE_T *outNameLen, SIZE_T *outBaseLen)
+{
+    SIZE_T start = 0;
+    for (SIZE_T i = 0; i < wlen; i++)
+    {
+        if (buf[i] == L'\\' || buf[i] == L'/') start = i + 1;
+    }
+
+    SIZE_T nameLen = wlen - start;
+    SIZE_T baseLen = nameLen;
+    for (SIZE_T i = nameLen; i > 0; i--)
+    {
+        if (buf[start + i - 1] == L'.')
+        {
+            baseLen = i - 1;
+            break;
+        }
+    }
+
+    *outName = buf + start;
+    *outNameLen = nameLen;
+    *outBaseLen = baseLen;
+}
+
+#define BYOVD_EXACT_MATCH_MAX_LEN 4
+
+static BOOLEAN MatchesDriverName(const WCHAR *name, SIZE_T nameLen, SIZE_T baseLen, const CHAR *needle)
+{
+    if (CoreStrLenA(needle) <= BYOVD_EXACT_MATCH_MAX_LEN)
+        return WideEqualsAnsiLower(name, baseLen, needle);
+    return WideContainsAnsiLower(name, nameLen, needle);
+}
+
 static BOOLEAN FindManualSubstring(const WCHAR *buf, SIZE_T wlen, const CHAR **outMatch)
 {
+    const WCHAR *name = NULL;
+    SIZE_T nameLen = 0, baseLen = 0;
+    SplitFileName(buf, wlen, &name, &nameLen, &baseLen);
+
     for (SIZE_T i = 0; i < BYOVD_MANUAL_COUNT; i++)
     {
-        if (WideContainsAnsiLower(buf, wlen, g_ByovdManualSubstrings[i]))
+        if (MatchesDriverName(name, nameLen, baseLen, g_ByovdManualSubstrings[i]))
         {
             if (outMatch) *outMatch = g_ByovdManualSubstrings[i];
             return TRUE;
@@ -133,9 +185,13 @@ static BOOLEAN FindManualSubstring(const WCHAR *buf, SIZE_T wlen, const CHAR **o
 static BOOLEAN FindLolSubstring(const WCHAR *buf, SIZE_T wlen, const CHAR **outMatch)
 {
 #if BYOVD_LOL_SUBSTR_COUNT > 0
+    const WCHAR *name = NULL;
+    SIZE_T nameLen = 0, baseLen = 0;
+    SplitFileName(buf, wlen, &name, &nameLen, &baseLen);
+
     for (ULONG i = 0; i < BYOVD_LOL_SUBSTR_COUNT; i++)
     {
-        if (WideContainsAnsiLower(buf, wlen, g_ByovdLolSubstrings[i]))
+        if (MatchesDriverName(name, nameLen, baseLen, g_ByovdLolSubstrings[i]))
         {
             if (outMatch) *outMatch = g_ByovdLolSubstrings[i];
             return TRUE;
