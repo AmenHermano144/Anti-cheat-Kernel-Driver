@@ -23,8 +23,10 @@ static const UCHAR g_GateLabel[14] = { 'c','o','r','e','a','c','-','g','a','t','
 static AC_GATE_STATE g_Gate;
 
 // handlers that run privileged sequences which have to be canaried per os
-// build first. they stay dark until a signed push turns them on.
-static const AC_HANDLER_ID kDefaultOff[] = { AC_H_HVTRAP };
+// build first. they stay dark until a signed push turns them on. ntdll diff
+// also trips on av/edr products that hook user-mode ntdll, so it needs a
+// per-fleet allowlist before it can ship on.
+static const AC_HANDLER_ID kDefaultOff[] = { AC_H_HVTRAP, AC_H_NTDLLDIFF };
 
 static VOID HandlerGateSetDefaults(UCHAR flags[AC_GATE_FLAG_BYTES])
 {

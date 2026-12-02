@@ -39,6 +39,11 @@ typedef enum _AC_HANDLER_ID
     AC_H_IMGVERIFY     = 0x20,
     AC_H_SELFINTG      = 0x21,
     AC_H_FSFILTER      = 0x22,
+    AC_H_FORENSIC      = 0x23,
+    AC_H_SELFPROTECT   = 0x24,
+    AC_H_HOSTINTG      = 0x25,
+    AC_H_NTDLLDIFF     = 0x26,
+    AC_H_PERIPH        = 0x27,
 
     AC_HANDLER_COUNT   = 0x40,
 } AC_HANDLER_ID;

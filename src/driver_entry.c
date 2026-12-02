@@ -40,6 +40,9 @@
 #include "self_integrity.h"
 #include "image_verify.h"
 #include "fs_filter.h"
+#include "forensic_guard.h"
+#include "host_integrity.h"
+#include "periph_guard.h"
 
 CORE_AC_GLOBAL g_Core;
 
@@ -96,6 +99,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     status = FsFilterPrepare(RegistryPath);
     if (!NT_SUCCESS(status)) CORE_LOG("filter registry prep failed: 0x%08X", status);
+
+    status = ForensicGuardPrepare(RegistryPath);
+    if (!NT_SUCCESS(status)) CORE_LOG("forensic guard prep failed: 0x%08X", status);
 
     InterlockedExchange(&g_Core.InitState, 1);
 
@@ -173,6 +179,8 @@ static VOID CoreDeferredInit(PVOID Context)
     (VOID)TamperRootkitInit();
     (VOID)TamperRootkitSnapshot();
 
+    (VOID)HostIntegrityInit();
+
     (VOID)HookAuditInit();
     (VOID)HookAuditRegisterCallbacks();
 
@@ -224,6 +232,12 @@ static VOID CoreDeferredInit(PVOID Context)
     status = FsFilterStart(g_Core.DriverObject);
     if (!NT_SUCCESS(status)) CORE_LOG("FsFilterStart failed: 0x%08X", status);
 
+    status = ForensicGuardStart(g_Core.DriverObject);
+    if (!NT_SUCCESS(status)) CORE_LOG("ForensicGuardStart failed: 0x%08X", status);
+
+    status = PeriphGuardStart(g_Core.DriverObject);
+    if (!NT_SUCCESS(status)) CORE_LOG("PeriphGuardStart failed: 0x%08X", status);
+
     // ssdt baseline needs the page walker alive (it runs its own PwInit but
     // image_backing already initialized it a few steps back) and needs
     // imports resolved so the hot nt* exports can be looked up.
@@ -251,6 +265,8 @@ static VOID CoreDeferredInit(PVOID Context)
 
 fail:
     InterlockedExchange(&g_Core.InitState, 3);
+    PeriphGuardStop();
+    ForensicGuardStop();
     FsFilterStop();
     ImageVerifyShutdown();
     HookAuditUnregisterCallbacks();
@@ -395,6 +411,7 @@ static VOID CoreImageLoadNotify(PUNICODE_STRING FullImageName, HANDLE ProcessId,
     {
         if (HandlerGateAllowed(AC_H_GAMEINT))   (VOID)GameIntegrityOnUserImageLoad(ProcessId, FullImageName, ImageInfo);
         if (HandlerGateAllowed(AC_H_HOOKAUDIT)) (VOID)HookAuditOnUserImageLoad(ProcessId, FullImageName, ImageInfo);
+        HostIntegrityOnUserImageLoad(ProcessId, FullImageName, ImageInfo);
     }
 }
 
@@ -499,6 +516,8 @@ static VOID CorePollWorker(PVOID Context)
             if (HandlerGateAllowed(AC_H_SSDT))       (VOID)SsdtIntegrityVerify();
             if (HandlerGateAllowed(AC_H_DXGK))       (VOID)DxgkGuardVerify();
             if (HandlerGateAllowed(AC_H_HVDEEP))     (VOID)HvDeepVerify();
+            if (HandlerGateAllowed(AC_H_FORENSIC))   (VOID)ForensicGuardVerify();
+            if (HandlerGateAllowed(AC_H_NTDLLDIFF))  (VOID)HostIntegrityVerify();
             (VOID)ChannelFlushPending();
         }
 
@@ -531,6 +550,8 @@ VOID CoreDriverUnload(PDRIVER_OBJECT DriverObject)
     }
 
     NmiWatchdogUnregister();
+    PeriphGuardStop();
+    ForensicGuardStop();
     FsFilterStop();
     ImageVerifyShutdown();
     CoreUnregisterCallbacks();
@@ -554,6 +575,7 @@ VOID CoreDriverUnload(PDRIVER_OBJECT DriverObject)
     DmaDetectShutdown();
     OverlayDetectShutdown();
     HookAuditShutdown();
+    HostIntegrityShutdown();
     TamperRootkitShutdown();
     InputIntegrityShutdown();
     ExecRegionScanShutdown();

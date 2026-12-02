@@ -74,6 +74,7 @@ static const CHAR *g_ByovdManualSubstrings[] =
     "amdepuip",
     "amdepusbdbg",
     "sysinternalsldr",
+    "rskernelengine",
 };
 
 // loldrivers-derived substrings + SHA-256 fingerprints. the blob is generated

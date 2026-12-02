@@ -4,9 +4,18 @@
 #include "anti_tamper.h"
 #include "strings.h"
 #include "game_integrity.h"
+#include "handler_gate.h"
+#include "host_integrity.h"
 
 #define HOOK_PROCESS_STRIP_MASK   (0x0001u | 0x0002u | 0x0008u | 0x0010u | 0x0020u | 0x0040u | 0x0200u | 0x0800u)
 #define HOOK_THREAD_STRIP_MASK    (0x0001u | 0x0002u | 0x0010u | 0x0020u | 0x0080u | 0x0100u | 0x0200u)
+
+// the ac client keeps PROCESS_TERMINATE / THREAD_TERMINATE: the launcher and
+// the user must still be able to close it, and a dead client already shows up
+// as a dropped session. suspend, memory access and injection are what a
+// "stopped bypass" needs, and those go.
+#define HOOK_CLIENT_PROCESS_STRIP_MASK  (HOOK_PROCESS_STRIP_MASK & ~0x0001u)
+#define HOOK_CLIENT_THREAD_STRIP_MASK   (HOOK_THREAD_STRIP_MASK & ~0x0001u)
 
 #define KUSER_SHARED_SYSTEMTIME   0xFFFFF78000000014ULL
 
@@ -135,6 +144,7 @@ static ULONG64 ReadSharedSystemTime(VOID)
 static VOID ThreadNotifyCb(HANDLE ProcessId, HANDLE ThreadId, BOOLEAN Create)
 {
     if (!Create) return;
+    HostIntegrityOnThreadCreate(ProcessId, ThreadId);
     if (!GameIntegrityIsProtectedPid(ProcessId)) return;
 
     HANDLE callerPid = PsGetCurrentProcessId();
@@ -173,13 +183,28 @@ static VOID ThreadNotifyCb(HANDLE ProcessId, HANDLE ThreadId, BOOLEAN Create)
     if (target) ObDereferenceObject(target);
 }
 
-static BOOLEAN ShouldStripForProcess(PEPROCESS caller, PEPROCESS target)
+static BOOLEAN IsAcClientPid(HANDLE pid)
 {
+    if (!InterlockedCompareExchange(&g_Core.SessionActive, 0, 0)) return FALSE;
+    ULONG clientPid = g_Core.SessionPid;
+    return clientPid != 0 && (ULONG)(ULONG_PTR)pid == clientPid;
+}
+
+static BOOLEAN ShouldStripForProcess(PEPROCESS caller, PEPROCESS target, BOOLEAN *outClient)
+{
+    *outClient = FALSE;
     if (!caller || !target) return FALSE;
     if (caller == target) return FALSE;
     HANDLE pid = PsGetProcessId(target);
-    if (!GameIntegrityIsProtectedPid(pid)) return FALSE;
-    return !CallerIsTrusted(caller);
+
+    if (GameIntegrityIsProtectedPid(pid)) return !CallerIsTrusted(caller);
+
+    if (IsAcClientPid(pid) && HandlerGateAllowed(AC_H_SELFPROTECT))
+    {
+        *outClient = TRUE;
+        return !CallerIsTrusted(caller);
+    }
+    return FALSE;
 }
 
 static OB_PREOP_CALLBACK_STATUS ObjectPreCallback(PVOID RegistrationContext,
@@ -210,7 +235,10 @@ static OB_PREOP_CALLBACK_STATUS ObjectPreCallback(PVOID RegistrationContext,
         return OB_PREOP_SUCCESS;
     }
 
-    if (!ShouldStripForProcess(caller, target)) return OB_PREOP_SUCCESS;
+    BOOLEAN acClient = FALSE;
+    if (!ShouldStripForProcess(caller, target, &acClient)) return OB_PREOP_SUCCESS;
+    if (acClient)
+        stripMask = isThread ? HOOK_CLIENT_THREAD_STRIP_MASK : HOOK_CLIENT_PROCESS_STRIP_MASK;
 
     ACCESS_MASK *desired;
     ACCESS_MASK  original;
@@ -241,6 +269,7 @@ static OB_PREOP_CALLBACK_STATUS ObjectPreCallback(PVOID RegistrationContext,
     HANDLE targetPid = PsGetProcessId(target);
 
     flagBits |= (isThread ? WIRE_HANDLE_FLAG_THREAD : 0);
+    flagBits |= (acClient ? WIRE_HANDLE_FLAG_AC_CLIENT : 0);
     if (!ShouldReportStrip(callerPid, targetPid, flagBits, stripped)) return OB_PREOP_SUCCESS;
 
     WIRE_HANDLE_AUDIT hrec;

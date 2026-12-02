@@ -50,6 +50,9 @@
 #define WIRE_REC_SELF_INTEGRITY 0x6B
 #define WIRE_REC_IMAGE_VERIFY   0x6C
 #define WIRE_REC_FILE_EVENT     0x6D
+#define WIRE_REC_REG_EVENT      0x6E
+#define WIRE_REC_TIME_SHIFT     0x6F
+#define WIRE_REC_PERIPHERAL     0x70
 #define WIRE_REC_TEARDOWN       0x02
 
 #define MP_VERDICT_WAITING      0
@@ -88,6 +91,9 @@
 #define WIRE_HOOK_OP_REMOTE_THREAD   1
 #define WIRE_HOOK_OP_PARASITE_DLL    2
 #define WIRE_HOOK_OP_HANDLE_STRIP    3
+#define WIRE_HOOK_OP_PRIVATE_THREAD  4
+#define WIRE_HOOK_OP_HOST_D3D        5
+#define WIRE_HOOK_OP_NTDLL_STUB      6
 
 #define WIRE_HOOK_FLAG_ALLOWED       0x0001
 #define WIRE_HOOK_FLAG_STRIPPED      0x0002
@@ -95,9 +101,14 @@
 #define WIRE_HOOK_FLAG_FOREIGN_DIR   0x0008
 #define WIRE_HOOK_FLAG_NAME_MATCH    0x0010
 #define WIRE_HOOK_FLAG_CROSS_PROC    0x0020
+#define WIRE_HOOK_FLAG_PRIVATE_EXEC  0x0040
+#define WIRE_HOOK_FLAG_MAPPED_EXEC   0x0080
+#define WIRE_HOOK_FLAG_D3D_LEGACY    0x0100
+#define WIRE_HOOK_FLAG_D3D_MODERN    0x0200
 
 #define WIRE_HANDLE_FLAG_THREAD      0x0001
 #define WIRE_HANDLE_FLAG_DUP         0x0002
+#define WIRE_HANDLE_FLAG_AC_CLIENT   0x0004
 
 #define TRUST_SIGNAL_KIND_HEURISTIC   1
 #define TRUST_SIGNAL_KIND_INTEGRITY   2
@@ -718,11 +729,22 @@ typedef struct _WIRE_IMAGE_VERIFY
 
 #define FILE_EVT_OP_CREATE_WRITE      1
 #define FILE_EVT_OP_RENAME_TO         2
+#define FILE_EVT_OP_DELETE            3
+#define FILE_EVT_OP_RENAME_FROM       4
+#define FILE_EVT_OP_TRUNCATE          5
+#define FILE_EVT_OP_SET_SECURITY      6
+#define FILE_EVT_OP_USN_DELETE        7
+#define FILE_EVT_OP_USN_CREATE        8
+#define FILE_EVT_OP_TIMESTOMP         9
 
 #define FILE_EVT_FLAG_DRIVER_EXT      0x00000001
 #define FILE_EVT_FLAG_DRIVERS_DIR     0x00000002
 #define FILE_EVT_FLAG_NEW_FILE        0x00000004
 #define FILE_EVT_FLAG_OVERWRITE       0x00000008
+#define FILE_EVT_FLAG_PREFETCH        0x00000010
+#define FILE_EVT_FLAG_EVTX            0x00000020
+#define FILE_EVT_FLAG_HV_DROP         0x00000040
+#define FILE_EVT_FLAG_USN             0x00000080
 
 typedef struct _WIRE_FILE_EVENT
 {
@@ -738,4 +760,88 @@ typedef struct _WIRE_FILE_EVENT
     WCHAR   SourcePath[260];
     UCHAR   ProcessImageName[16];
 } WIRE_FILE_EVENT, *PWIRE_FILE_EVENT;
+
+#define REG_EVT_RULE_SVC_SYSMAIN      1
+#define REG_EVT_RULE_SVC_EVENTLOG     2
+#define REG_EVT_RULE_SVC_PCASVC       3
+#define REG_EVT_RULE_SVC_DPS          4
+#define REG_EVT_RULE_SVC_BAM          5
+#define REG_EVT_RULE_BAM_STATE        6
+#define REG_EVT_RULE_CI_BLOCKLIST     7
+#define REG_EVT_RULE_PREFETCHER       8
+#define REG_EVT_RULE_HVCI             9
+#define REG_EVT_RULE_PCA_POLICY       10
+#define REG_EVT_RULE_PSSUSPEND        11
+#define REG_EVT_RULE_EVT_CHANNEL      12
+#define REG_EVT_RULE_SCRIPTBLOCK      13
+#define REG_EVT_RULE_OWN_SERVICE      14
+
+#define REG_EVT_OP_SET_VALUE          0x00000001
+#define REG_EVT_OP_DELETE_VALUE       0x00000002
+#define REG_EVT_OP_DELETE_KEY         0x00000004
+#define REG_EVT_OP_SET_SECURITY       0x00000008
+#define REG_EVT_OP_RENAME_KEY         0x00000010
+
+#define REG_EVT_FLAG_DWORD_VALID      0x00000001
+#define REG_EVT_FLAG_DISABLING        0x00000002
+#define REG_EVT_FLAG_KEY_TAMPER       0x00000004
+
+typedef struct _WIRE_REG_EVENT
+{
+    ULONG64 ProcessId;
+    ULONG64 ThreadId;
+    ULONG   Rule;
+    ULONG   Operation;
+    ULONG   Flags;
+    ULONG   ValueType;
+    ULONG   DataDword;
+    USHORT  KeyPathLen;
+    USHORT  ValueNameLen;
+    WCHAR   KeyPath[200];
+    WCHAR   ValueName[64];
+    UCHAR   ProcessImageName[16];
+} WIRE_REG_EVENT, *PWIRE_REG_EVENT;
+
+#define TIME_SHIFT_FLAG_OBSERVED      0x00000001
+#define TIME_SHIFT_FLAG_UNOBSERVED    0x00000002
+
+typedef struct _WIRE_TIME_SHIFT
+{
+    ULONG64 ProcessId;
+    LONG64  DeltaSeconds;
+    ULONG   Count;
+    ULONG   Flags;
+    UCHAR   ProcessImageName[16];
+} WIRE_TIME_SHIFT, *PWIRE_TIME_SHIFT;
+
+#define PERIPH_KIND_USB_SERIAL            1
+#define PERIPH_KIND_HID_MOUSE             2
+#define PERIPH_KIND_MONITOR               3
+
+#define PERIPH_FLAG_ARRIVAL               0x00000001
+#define PERIPH_FLAG_CONTAINER_VALID       0x00000002
+#define PERIPH_FLAG_SERIAL_BRIDGE         0x00000004
+#define PERIPH_FLAG_MCU_MOUSE             0x00000008
+#define PERIPH_FLAG_BRIDGE_VID_MOUSE      0x00000010
+#define PERIPH_FLAG_CONTAINER_PAIR        0x00000020
+#define PERIPH_FLAG_FUSER_EDID            0x00000040
+#define PERIPH_FLAG_EDID_BAD_HEADER       0x00000080
+#define PERIPH_FLAG_EDID_BAD_CHECKSUM     0x00000100
+#define PERIPH_FLAG_EDID_MISSING          0x00000200
+#define PERIPH_FLAG_EDID_ID_MISMATCH      0x00000400
+
+typedef struct _WIRE_PERIPHERAL
+{
+    ULONG   Kind;
+    ULONG   Flags;
+    USHORT  VendorId;
+    USHORT  ProductId;
+    USHORT  PairVendorId;
+    USHORT  PairProductId;
+    UCHAR   ContainerId[16];
+    CHAR    HardwareId[16];
+    UCHAR   EdidSha256[32];
+    USHORT  InstancePathLen;
+    WCHAR   InstancePath[160];
+} WIRE_PERIPHERAL, *PWIRE_PERIPHERAL;
 #pragma pack(pop)
