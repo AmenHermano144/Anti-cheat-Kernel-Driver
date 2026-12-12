@@ -94,6 +94,7 @@
 #define WIRE_HOOK_OP_PRIVATE_THREAD  4
 #define WIRE_HOOK_OP_HOST_D3D        5
 #define WIRE_HOOK_OP_NTDLL_STUB      6
+#define WIRE_HOOK_OP_UNBACKED_CALLER 7
 
 #define WIRE_HOOK_FLAG_ALLOWED       0x0001
 #define WIRE_HOOK_FLAG_STRIPPED      0x0002
@@ -105,6 +106,8 @@
 #define WIRE_HOOK_FLAG_MAPPED_EXEC   0x0080
 #define WIRE_HOOK_FLAG_D3D_LEGACY    0x0100
 #define WIRE_HOOK_FLAG_D3D_MODERN    0x0200
+#define WIRE_HOOK_FLAG_UNBACKED_FRAME 0x0400
+#define WIRE_HOOK_FLAG_KERNEL_HANDLE 0x0800
 
 #define WIRE_HANDLE_FLAG_THREAD      0x0001
 #define WIRE_HANDLE_FLAG_DUP         0x0002
@@ -686,6 +689,7 @@ typedef struct _WIRE_HV_DEEP
 #define SELF_INTG_FLAG_NO_RELOC_DIR   0x00000004
 #define SELF_INTG_FLAG_ODD_RELOC      0x00000008
 #define SELF_INTG_FLAG_RELOC_OVERFLOW 0x00000010
+#define SELF_INTG_FLAG_IAT_DRIFT      0x00000020
 
 typedef struct _WIRE_SELF_INTEGRITY
 {
@@ -694,7 +698,7 @@ typedef struct _WIRE_SELF_INTEGRITY
     ULONG   RelocCount;
     ULONG   DriftSection;
     ULONG   DriftOffset;
-    ULONG   Reserved;
+    ULONG   IatDriftEntry;
     UCHAR   ImageHash[32];
     UCHAR   BaselineHash[32];
     UCHAR   AttestDigest[32];

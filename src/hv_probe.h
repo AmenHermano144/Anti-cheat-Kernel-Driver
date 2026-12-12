@@ -13,6 +13,10 @@
 #define HV_PROBE_FLAG_IDT_OUT_OF_RANGE 0x00000020
 #define HV_PROBE_FLAG_GDT_OUT_OF_RANGE 0x00000040
 #define HV_PROBE_FLAG_TSCP_MISMATCH    0x00000080
+#define HV_PROBE_FLAG_SHARED_PAGE      0x00000100
+#define HV_PROBE_FLAG_SYNTH_MSR        0x00000200
+#define HV_PROBE_FLAG_SYNTH_SKIPPED    0x00000400
+#define HV_PROBE_FLAG_HIDDEN_HV        0x00000800
 
 #pragma pack(push, 1)
 typedef struct _HV_PROBE_CPUID_SAMPLE
@@ -56,6 +60,11 @@ typedef struct _HV_PROBE_REPORT
     HV_PROBE_PORT_SAMPLE  Port[HV_PROBE_PORT_SITES];
 
     CHAR                  HvVendor[16];
+
+    ULONG64               HvSharedPage;
+    ULONG64               SynthTimeRef;
+    LONG                  SharedPageStatus;
+    ULONG                 Reserved2;
 } HV_PROBE_REPORT, *PHV_PROBE_REPORT;
 
 NTSTATUS HvProbeInit(VOID);

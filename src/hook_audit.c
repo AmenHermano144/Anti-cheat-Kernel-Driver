@@ -21,6 +21,10 @@
 
 #define HOOK_DEDUP_SLOTS          64
 #define HOOK_DEDUP_WINDOW_100NS   (30ULL * 10000000ULL)
+#define HOOK_DEDUP_UNBACKED       0x80000000u
+
+#define HOOK_STACK_FRAMES         32
+#define HOOK_KERNEL_VA_FLOOR      0xFFFF800000000000ULL
 
 NTKERNELAPI BOOLEAN NTAPI PsIsProtectedProcess(PEPROCESS Process);
 NTKERNELAPI BOOLEAN NTAPI PsIsProtectedProcessLight(PEPROCESS Process);
@@ -141,44 +145,72 @@ static ULONG64 ReadSharedSystemTime(VOID)
     }
 }
 
+// a mapped driver never gets a loaded-module entry, so any return address on
+// our own stack that no image owns is code that came in through the side
+// door. the walk only sees kernel frames; the unwinder stops at the first
+// frame without .pdata, which is usually the very frame we are looking for.
+static ULONG64 FindUnbackedKernelFrame(VOID)
+{
+    PVOID frames[HOOK_STACK_FRAMES];
+    USHORT n = RtlCaptureStackBackTrace(1, HOOK_STACK_FRAMES, frames, NULL);
+
+    for (USHORT i = 0; i < n; i++)
+    {
+        ULONG64 pc = (ULONG64)(ULONG_PTR)frames[i];
+        if (pc < HOOK_KERNEL_VA_FLOOR) break;
+
+        PVOID owner = NULL;
+        if (!RtlPcToFileHeader(frames[i], &owner)) return pc;
+    }
+    return 0;
+}
+
+static VOID CopyTargetImageName(PEPROCESS target, WIRE_HOOK_AUDIT *rec)
+{
+    const CHAR *img = target ? PsGetProcessImageFileName(target) : NULL;
+    if (!img) return;
+    for (ULONG i = 0; i < sizeof(rec->TargetImageName) - 1 && img[i]; i++)
+        rec->TargetImageName[i] = (UCHAR)img[i];
+}
+
 static VOID ThreadNotifyCb(HANDLE ProcessId, HANDLE ThreadId, BOOLEAN Create)
 {
     if (!Create) return;
     HostIntegrityOnThreadCreate(ProcessId, ThreadId);
     if (!GameIntegrityIsProtectedPid(ProcessId)) return;
 
-    HANDLE callerPid = PsGetCurrentProcessId();
-    if (callerPid == ProcessId) return;
+    // a kernel cheat attached to the game creates its threads "from inside",
+    // so the same-process shortcut only holds when every frame is backed.
+    HANDLE  callerPid = PsGetCurrentProcessId();
+    ULONG64 unbacked  = FindUnbackedKernelFrame();
+    if (callerPid == ProcessId && !unbacked) return;
 
     PEPROCESS caller = PsGetCurrentProcess();
-    const CHAR *targetImgA = NULL;
-
     PEPROCESS target = NULL;
-    if (NT_SUCCESS(PsLookupProcessByProcessId(ProcessId, &target)) && target)
-    {
-        targetImgA = PsGetProcessImageFileName(target);
-    }
+    (VOID)PsLookupProcessByProcessId(ProcessId, &target);
 
     WIRE_HOOK_AUDIT rec;
     RtlZeroMemory(&rec, sizeof(rec));
     rec.Operation = WIRE_HOOK_OP_REMOTE_THREAD;
-    rec.DecisionFlags = WIRE_HOOK_FLAG_CROSS_PROC;
+    rec.DecisionFlags = (callerPid != ProcessId) ? WIRE_HOOK_FLAG_CROSS_PROC : 0;
     rec.TargetProcessId = (ULONG64)(ULONG_PTR)ProcessId;
     rec.CallerProcessId = (ULONG64)(ULONG_PTR)callerPid;
     rec.CallerThreadId = (ULONG64)(ULONG_PTR)ThreadId;
     rec.SystemTime = ReadSharedSystemTime();
     FillCallerImage(caller, &rec);
+    CopyTargetImageName(target, &rec);
 
-    if (targetImgA)
+    if (unbacked)
     {
-        for (ULONG i = 0; i < sizeof(rec.TargetImageName) - 1 && targetImgA[i]; i++)
-        {
-            rec.TargetImageName[i] = (UCHAR)targetImgA[i];
-        }
+        rec.DecisionFlags |= WIRE_HOOK_FLAG_UNBACKED_FRAME;
+        rec.SuspectAddress = unbacked;
     }
 
     (VOID)EventsReportHookAudit(&rec);
-    (VOID)EventsReportTamper(AC_TAMPER_REASON_REMOTE_THREAD, (PVOID)(ULONG_PTR)callerPid);
+    if (unbacked)
+        (VOID)EventsReportTamper(AC_TAMPER_REASON_UNBACKED_CALLER, (PVOID)unbacked);
+    else
+        (VOID)EventsReportTamper(AC_TAMPER_REASON_REMOTE_THREAD, (PVOID)(ULONG_PTR)callerPid);
 
     if (target) ObDereferenceObject(target);
 }
@@ -207,12 +239,50 @@ static BOOLEAN ShouldStripForProcess(PEPROCESS caller, PEPROCESS target, BOOLEAN
     return FALSE;
 }
 
+// kernel handles and the system process skip the strip (the os needs them),
+// which is exactly the lane a mapped driver uses. nothing is denied here; the
+// caller's stack is just checked for frames no loaded image owns.
+static VOID AuditKernelCaller(POB_PRE_OPERATION_INFORMATION Info, PEPROCESS caller, PEPROCESS target)
+{
+    if (!target) return;
+
+    HANDLE targetPid = PsGetProcessId(target);
+    if (!GameIntegrityIsProtectedPid(targetPid) && !IsAcClientPid(targetPid)) return;
+
+    ACCESS_MASK access = (Info->Operation == OB_OPERATION_HANDLE_DUPLICATE)
+        ? Info->Parameters->DuplicateHandleInformation.OriginalDesiredAccess
+        : Info->Parameters->CreateHandleInformation.OriginalDesiredAccess;
+
+    ULONG64 pc = FindUnbackedKernelFrame();
+    if (!pc) return;
+
+    HANDLE callerPid = PsGetProcessId(caller);
+    ULONG  key = HOOK_DEDUP_UNBACKED | (ULONG)((pc >> PAGE_SHIFT) & 0x7FFFFFFFu);
+    if (!ShouldReportStrip(callerPid, targetPid, key, access ? access : 1)) return;
+
+    WIRE_HOOK_AUDIT hk;
+    RtlZeroMemory(&hk, sizeof(hk));
+    hk.Operation = WIRE_HOOK_OP_UNBACKED_CALLER;
+    hk.DecisionFlags = WIRE_HOOK_FLAG_UNBACKED_FRAME | WIRE_HOOK_FLAG_CROSS_PROC;
+    if (Info->KernelHandle) hk.DecisionFlags |= WIRE_HOOK_FLAG_KERNEL_HANDLE;
+    hk.TargetProcessId = (ULONG64)(ULONG_PTR)targetPid;
+    hk.CallerProcessId = (ULONG64)(ULONG_PTR)callerPid;
+    hk.CallerThreadId = (ULONG64)(ULONG_PTR)PsGetCurrentThreadId();
+    hk.SuspectAddress = pc;
+    hk.SystemTime = ReadSharedSystemTime();
+    FillCallerImage(caller, &hk);
+    CopyTargetImageName(target, &hk);
+
+    (VOID)EventsReportHookAudit(&hk);
+    (VOID)EventsReportTamper(AC_TAMPER_REASON_UNBACKED_CALLER, (PVOID)pc);
+}
+
 static OB_PREOP_CALLBACK_STATUS ObjectPreCallback(PVOID RegistrationContext,
                                                   POB_PRE_OPERATION_INFORMATION Info)
 {
     UNREFERENCED_PARAMETER(RegistrationContext);
 
-    if (!Info || Info->KernelHandle) return OB_PREOP_SUCCESS;
+    if (!Info) return OB_PREOP_SUCCESS;
 
     PEPROCESS caller = PsGetCurrentProcess();
     PEPROCESS target = NULL;
@@ -233,6 +303,12 @@ static OB_PREOP_CALLBACK_STATUS ObjectPreCallback(PVOID RegistrationContext,
     else
     {
         return OB_PREOP_SUCCESS;
+    }
+
+    if (Info->KernelHandle || caller == PsInitialSystemProcess)
+    {
+        AuditKernelCaller(Info, caller, target);
+        if (Info->KernelHandle) return OB_PREOP_SUCCESS;
     }
 
     BOOLEAN acClient = FALSE;

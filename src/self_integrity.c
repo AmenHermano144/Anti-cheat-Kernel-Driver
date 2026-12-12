@@ -5,9 +5,11 @@
 #include "anti_tamper.h"
 #include "channels.h"
 #include "wire_records.h"
+#include "imports.h"
 
 #define SI_MAX_SECTIONS     16
 #define SI_MAX_RELOCS       4096
+#define SI_MAX_HOLES        4
 
 #pragma pack(push, 1)
 typedef struct _SI_SECTION_ENTRY
@@ -30,6 +32,7 @@ typedef struct _SI_ATTEST_MSG
     ULONG SafeBootMode;
     UCHAR KdAttached;
     UCHAR Reserved[3];
+    ULONG TamperLatch;
 } SI_ATTEST_MSG;
 #pragma pack(pop)
 
@@ -41,6 +44,12 @@ typedef struct _SI_SECTION
     UCHAR  BaselineDigest[SELF_INTG_DIGEST_LEN];
 } SI_SECTION;
 
+typedef struct _SI_HOLE
+{
+    ULONG Rva;
+    ULONG Size;
+} SI_HOLE;
+
 static const UCHAR g_ImageLabel[16]  = { 'c','o','r','e','a','c','-','s','e','l','f','-','v','1',0,0 };
 static const UCHAR g_AttestLabel[16] = { 'c','o','r','e','a','c','-','a','t','t','e','s','t','-','v','1' };
 
@@ -50,6 +59,11 @@ static PULONG        g_Relocs = NULL;
 static ULONG         g_RelocCount = 0;
 static ULONG_PTR     g_ImageBase = 0;
 static ULONG         g_LayoutFlags = 0;
+static SI_HOLE       g_Holes[SI_MAX_HOLES];
+static ULONG         g_HoleCount = 0;
+static PULONG64      g_IatBaseline = NULL;
+static ULONG         g_IatRva = 0;
+static ULONG         g_IatEntries = 0;
 static UCHAR         g_BaselineHash[SELF_INTG_DIGEST_LEN];
 static UCHAR         g_LastReportedHash[SELF_INTG_DIGEST_LEN];
 static BOOLEAN       g_BaselineValid = FALSE;
@@ -142,6 +156,96 @@ static VOID CaptureRelocs(PUCHAR base, PIMAGE_NT_HEADERS nt)
     g_RelocCount = count;
 }
 
+static VOID AddHole(ULONG rva, ULONG size)
+{
+    if (size == 0) return;
+    if (g_HoleCount >= SI_MAX_HOLES)
+    {
+        g_LayoutFlags |= SELF_INTG_FLAG_LAYOUT_FAILED;
+        return;
+    }
+    g_Holes[g_HoleCount].Rva  = rva;
+    g_Holes[g_HoleCount].Size = size;
+    g_HoleCount++;
+}
+
+// the loader writes into .rdata after mapping: the iat gets resolved imports
+// and the cfg check/dispatch slots get the kernel's guard routines. none of
+// that is knowable from the file, so those bytes are zeroed in the snapshot
+// and the iat is held against its own load-time copy instead.
+static VOID CaptureHoles(PUCHAR base, PIMAGE_NT_HEADERS nt)
+{
+    g_HoleCount = 0;
+
+    IMAGE_DATA_DIRECTORY iat = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT];
+    if (iat.VirtualAddress && iat.Size)
+    {
+        AddHole(iat.VirtualAddress, iat.Size);
+        g_IatRva = iat.VirtualAddress;
+        g_IatEntries = iat.Size / sizeof(ULONG64);
+    }
+
+    IMAGE_DATA_DIRECTORY lc = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
+    if (lc.VirtualAddress == 0 || lc.Size < sizeof(ULONG)) return;
+
+    PIMAGE_LOAD_CONFIG_DIRECTORY64 cfg = (PIMAGE_LOAD_CONFIG_DIRECTORY64)(base + lc.VirtualAddress);
+    if (!RangeIsMapped(cfg, sizeof(ULONG))) return;
+
+    ULONG need = FIELD_OFFSET(IMAGE_LOAD_CONFIG_DIRECTORY64, GuardCFDispatchFunctionPointer) + sizeof(ULONG64);
+    if (cfg->Size < need || !RangeIsMapped(cfg, need)) return;
+
+    ULONG64 slots[2] = { cfg->GuardCFCheckFunctionPointer, cfg->GuardCFDispatchFunctionPointer };
+    for (ULONG i = 0; i < ARRAYSIZE(slots); i++)
+    {
+        if (slots[i] < (ULONG64)base) continue;
+        ULONG64 rva = slots[i] - (ULONG64)base;
+        if (rva >= nt->OptionalHeader.SizeOfImage) continue;
+        AddHole((ULONG)rva, sizeof(ULONG64));
+    }
+}
+
+static VOID CaptureIat(PUCHAR base)
+{
+    if (g_IatEntries == 0) return;
+
+    PULONG64 live = (PULONG64)(base + g_IatRva);
+    if (!RangeIsMapped(live, g_IatEntries * sizeof(ULONG64)))
+    {
+        g_IatEntries = 0;
+        return;
+    }
+
+    g_IatBaseline = (PULONG64)CoreAlloc(g_IatEntries * sizeof(ULONG64), CORE_AC_POOL_TAG_INTG);
+    if (!g_IatBaseline)
+    {
+        g_IatEntries = 0;
+        g_LayoutFlags |= SELF_INTG_FLAG_LAYOUT_FAILED;
+        return;
+    }
+    RtlCopyMemory(g_IatBaseline, live, g_IatEntries * sizeof(ULONG64));
+}
+
+// first iat slot that moved since load, or (ULONG)-1. a slot that still
+// matches but points outside every loaded image counts too: it means the
+// baseline was taken after someone got there first.
+static ULONG FindIatDrift(PULONG64 observedOut)
+{
+    if (!g_IatBaseline) return (ULONG)-1;
+
+    volatile ULONG64 *live = (volatile ULONG64 *)(g_ImageBase + g_IatRva);
+    for (ULONG i = 0; i < g_IatEntries; i++)
+    {
+        ULONG64 v = live[i];
+        PVOID owner = NULL;
+        if (v != g_IatBaseline[i] || (v && !RtlPcToFileHeader((PVOID)v, &owner)))
+        {
+            *observedOut = v;
+            return i;
+        }
+    }
+    return (ULONG)-1;
+}
+
 NTSTATUS SelfIntegrityCaptureLayout(PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
@@ -165,11 +269,16 @@ NTSTATUS SelfIntegrityCaptureLayout(PDRIVER_OBJECT DriverObject)
     PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) goto bad;
 
+    // read-only data goes in too: the backend pubkey, the encoded strings,
+    // the import hash tables and the byovd blob all live in .rdata, and one
+    // dma write there flips a verdict without touching a byte of code.
     PIMAGE_SECTION_HEADER sec = IMAGE_FIRST_SECTION(nt);
     for (USHORT i = 0; i < nt->FileHeader.NumberOfSections && g_SectionCount < SI_MAX_SECTIONS; i++)
     {
         ULONG ch = sec[i].Characteristics;
-        if (!(ch & IMAGE_SCN_MEM_EXECUTE)) continue;
+        BOOLEAN code   = (ch & IMAGE_SCN_MEM_EXECUTE) != 0;
+        BOOLEAN roData = (ch & IMAGE_SCN_MEM_READ) && !(ch & IMAGE_SCN_MEM_WRITE);
+        if (!code && !roData) continue;
         // INIT and friends are freed after DriverEntry
         if (ch & IMAGE_SCN_MEM_DISCARDABLE) continue;
         if (sec[i].Misc.VirtualSize == 0) continue;
@@ -181,6 +290,8 @@ NTSTATUS SelfIntegrityCaptureLayout(PDRIVER_OBJECT DriverObject)
     if (g_SectionCount == 0) goto bad;
 
     CaptureRelocs(base, nt);
+    CaptureHoles(base, nt);
+    CaptureIat(base);
 
     InterlockedExchange(&g_LayoutReady, 1);
     return STATUS_SUCCESS;
@@ -205,6 +316,13 @@ static VOID SnapshotSection(ULONG idx, PUCHAR outBuf)
 
         PULONG64 slot = (PULONG64)(outBuf + (rva - s->Rva));
         *slot -= (ULONG64)g_ImageBase;
+    }
+
+    for (ULONG h = 0; h < g_HoleCount; h++)
+    {
+        ULONG64 lo = max((ULONG64)g_Holes[h].Rva, (ULONG64)s->Rva);
+        ULONG64 hi = min((ULONG64)g_Holes[h].Rva + g_Holes[h].Size, (ULONG64)s->Rva + s->Size);
+        if (lo < hi) RtlZeroMemory(outBuf + (lo - s->Rva), (SIZE_T)(hi - lo));
     }
 }
 
@@ -287,6 +405,7 @@ static VOID BuildAttest(const UCHAR imageHash[SELF_INTG_DIGEST_LEN], UCHAR outDi
     PULONG safeBoot = EnvSafeBootModePtr();
     msg.SafeBootMode = safeBoot ? *safeBoot : 0xFFFFFFFFu;
     msg.KdAttached   = (UCHAR)((*KdDebuggerEnabled & 1) & ((*KdDebuggerNotPresent & 1) ^ 1));
+    msg.TamperLatch  = AcTamperLatchValue();
 
     if (!NT_SUCCESS(CryptoSha256(&msg, sizeof(msg), outDigest)))
         RtlZeroMemory(outDigest, SELF_INTG_DIGEST_LEN);
@@ -318,7 +437,8 @@ NTSTATUS SelfIntegrityVerify(VOID)
     rep.RelocCount   = g_RelocCount;
     rep.DriftSection = (ULONG)-1;
 
-    BOOLEAN freshDrift = FALSE;
+    BOOLEAN freshDrift  = FALSE;
+    ULONG64 iatObserved = 0;
 
     ExAcquireFastMutex(&g_Lock);
     NTSTATUS s = HashImage(rep.ImageHash, &rep, FALSE);
@@ -333,7 +453,10 @@ NTSTATUS SelfIntegrityVerify(VOID)
             freshDrift = TRUE;
         }
     }
+    rep.IatDriftEntry = FindIatDrift(&iatObserved);
     ExReleaseFastMutex(&g_Lock);
+
+    if (rep.IatDriftEntry != (ULONG)-1) rep.Flags |= SELF_INTG_FLAG_IAT_DRIFT;
 
     if (!NT_SUCCESS(s)) return s;
 
@@ -343,6 +466,10 @@ NTSTATUS SelfIntegrityVerify(VOID)
     {
         AcTamperOnViolation(AC_TAMPER_REASON_SELF_TEXT,
                             (PVOID)(g_ImageBase + g_Sections[rep.DriftSection].Rva + rep.DriftOffset));
+    }
+    if ((rep.Flags & SELF_INTG_FLAG_IAT_DRIFT) && !AcTamperLatchHas(AC_TAMPER_REASON_SELF_IAT))
+    {
+        AcTamperOnViolation(AC_TAMPER_REASON_SELF_IAT, (PVOID)iatObserved);
     }
 
     return ChannelEnqueueRecord(WIRE_REC_SELF_INTEGRITY, &rep, sizeof(rep));
@@ -366,6 +493,12 @@ VOID SelfIntegrityShutdown(VOID)
         CoreFree(g_Relocs, CORE_AC_POOL_TAG_INTG);
         g_Relocs = NULL;
     }
+    if (g_IatBaseline)
+    {
+        CoreFree(g_IatBaseline, CORE_AC_POOL_TAG_INTG);
+        g_IatBaseline = NULL;
+    }
+    g_IatEntries = 0;
     g_RelocCount = 0;
     g_BaselineValid = FALSE;
     ExReleaseFastMutex(&g_Lock);

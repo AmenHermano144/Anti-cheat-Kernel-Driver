@@ -4,6 +4,7 @@
 #include "events.h"
 #include "handler_gate.h"
 #include "wire_records.h"
+#include "imports.h"
 
 #pragma pack(push, 1)
 typedef struct _DESCRIPTOR_REGISTER
@@ -15,6 +16,9 @@ typedef struct _DESCRIPTOR_REGISTER
 
 #define HV_PROBE_CPUID_HIGH_DELTA_TSC  2500ULL
 #define HV_PROBE_JITTER_RATIO          4
+
+#define HV_SYS_HYPERVISOR_SHARED_PAGE  0xC5
+#define HV_X64_MSR_TIME_REF_COUNT      0x40000020
 
 static ULONG64 g_LastRunTsc = 0;
 
@@ -95,6 +99,43 @@ static ULONG ClassifyHvVendor(const HV_PROBE_CPUID_SAMPLE *hv0x40, CHAR vendorOu
     return flags;
 }
 
+// windows maps the hypervisor shared page whenever it booted under one,
+// whatever cpuid says later. a blue-pill that clears the hv bit after boot
+// still leaves this pointer behind.
+static VOID ReadSharedPage(PHV_PROBE_REPORT out)
+{
+    PVOID page = NULL;
+    ULONG ret = 0;
+    NTSTATUS s = ZwQuerySystemInformation(HV_SYS_HYPERVISOR_SHARED_PAGE, &page, sizeof(page), &ret);
+    out->SharedPageStatus = s;
+    if (NT_SUCCESS(s) && page)
+    {
+        out->HvSharedPage = (ULONG64)(ULONG_PTR)page;
+        out->Flags |= HV_PROBE_FLAG_SHARED_PAGE;
+    }
+}
+
+// synthetic msrs only exist under a hyper-v compatible hypervisor; on bare
+// metal the read #gps. behind the trap gate until canaried per build.
+static VOID ReadSynthMsr(PHV_PROBE_REPORT out)
+{
+    if (!HandlerGateAllowed(AC_H_HVTRAP))
+    {
+        out->Flags |= HV_PROBE_FLAG_SYNTH_SKIPPED;
+        return;
+    }
+
+    __try
+    {
+        out->SynthTimeRef = __readmsr(HV_X64_MSR_TIME_REF_COUNT);
+        out->Flags |= HV_PROBE_FLAG_SYNTH_MSR;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        out->SynthTimeRef = 0;
+    }
+}
+
 NTSTATUS HvProbeRun(PHV_PROBE_REPORT out)
 {
     if (!out) return STATUS_INVALID_PARAMETER;
@@ -114,6 +155,15 @@ NTSTATUS HvProbeRun(PHV_PROBE_REPORT out)
     }
 
     out->Flags |= ClassifyHvVendor(&out->Cpuid[3], out->HvVendor);
+
+    ReadSharedPage(out);
+    ReadSynthMsr(out);
+
+    if (!(out->Flags & HV_PROBE_FLAG_HV_BIT_SET) &&
+        (out->Flags & (HV_PROBE_FLAG_SHARED_PAGE | HV_PROBE_FLAG_SYNTH_MSR)))
+    {
+        out->Flags |= HV_PROBE_FLAG_HIDDEN_HV;
+    }
 
     out->Rdtsc1 = AcRdtscSerialized();
     out->Rdtsc2 = AcRdtscSerialized();

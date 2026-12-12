@@ -3,15 +3,18 @@
 
 mirrors src/self_integrity.c byte for byte:
   image hash   = sha256("coreac-self-v1\\0\\0" || { rva, size, sha256(section') }*)
-  attest       = sha256("coreac-attest-v1" || image hash || safeboot u32 || kd u8 || 3x00)
+  attest       = sha256("coreac-attest-v1" || image hash || safeboot u32 || kd u8 || 3x00 || latch u32)
 
-section' is every executable, non-discardable section padded to its virtual
-size, with each DIR64 fixup that fits inside it rewritten to (value - ImageBase),
-i.e. back to an rva. the driver does the same with its live base, so both
-sides agree no matter where the loader mapped the image.
+section' is every non-discardable section that is executable or read-only
+data, padded to its virtual size, with each DIR64 fixup that fits inside it
+rewritten to (value - ImageBase), i.e. back to an rva. the driver does the
+same with its live base, so both sides agree no matter where the loader
+mapped the image. the bytes the loader writes after mapping (the iat and the
+cfg check/dispatch slots named by the load config) are zeroed on both sides.
 
-the "clean" attest assumes SafeBootMode == 0 and no kernel debugger attached;
-that is the value the companion must fold into the session kdf.
+the "clean" attest assumes SafeBootMode == 0, no kernel debugger attached and
+an empty tamper latch; that is the value the companion must fold into the
+session kdf.
 
 usage:
     python tools/self_hash.py build/Release/Core_ac.sys
@@ -22,7 +25,14 @@ import struct
 import sys
 
 IMAGE_SCN_MEM_EXECUTE = 0x20000000
+IMAGE_SCN_MEM_READ = 0x40000000
+IMAGE_SCN_MEM_WRITE = 0x80000000
 IMAGE_SCN_MEM_DISCARDABLE = 0x02000000
+DIR_LOAD_CONFIG = 10
+DIR_IAT = 12
+LC_GUARD_CHECK_OFF = 0x70
+LC_GUARD_DISPATCH_OFF = 0x78
+MAX_HOLES = 4
 IMAGE_REL_BASED_ABSOLUTE = 0
 IMAGE_REL_BASED_DIR64 = 10
 MAX_SECTIONS = 16
@@ -48,7 +58,8 @@ def parse(path):
     if struct.unpack_from("<H", data, opt)[0] != 0x20B:
         sys.exit("expected pe32+")
     image_base, = struct.unpack_from("<Q", data, opt + 24)
-    reloc_rva, reloc_size = struct.unpack_from("<II", data, opt + 112 + 5 * 8)
+    size_of_image, = struct.unpack_from("<I", data, opt + 56)
+    dirs = [struct.unpack_from("<II", data, opt + 112 + i * 8) for i in range(16)]
 
     sections = []
     for i in range(nsec):
@@ -56,7 +67,7 @@ def parse(path):
         vsize, va, rawsize, rawptr = struct.unpack_from("<IIII", data, off + 8)
         ch, = struct.unpack_from("<I", data, off + 36)
         sections.append(dict(va=va, vsize=vsize, rawsize=rawsize, rawptr=rawptr, ch=ch))
-    return data, image_base, reloc_rva, reloc_size, sections
+    return data, image_base, size_of_image, dirs, sections
 
 
 def rva_to_off(sections, rva):
@@ -70,14 +81,33 @@ def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
 
-    data, image_base, reloc_rva, reloc_size, sections = parse(sys.argv[1])
+    data, image_base, size_of_image, dirs, sections = parse(sys.argv[1])
+    reloc_rva, reloc_size = dirs[5]
 
-    hashed = [s for s in sections
-              if s["ch"] & IMAGE_SCN_MEM_EXECUTE
-              and not s["ch"] & IMAGE_SCN_MEM_DISCARDABLE
-              and s["vsize"]][:MAX_SECTIONS]
+    def wanted(ch):
+        code = ch & IMAGE_SCN_MEM_EXECUTE
+        ro_data = (ch & IMAGE_SCN_MEM_READ) and not (ch & IMAGE_SCN_MEM_WRITE)
+        return (code or ro_data) and not ch & IMAGE_SCN_MEM_DISCARDABLE
+
+    hashed = [s for s in sections if wanted(s["ch"]) and s["vsize"]][:MAX_SECTIONS]
     if not hashed:
-        sys.exit("no executable sections")
+        sys.exit("no hashable sections")
+
+    holes = []
+    iat_rva, iat_size = dirs[DIR_IAT]
+    if iat_rva and iat_size:
+        holes.append((iat_rva, iat_size))
+    lc_rva, lc_size = dirs[DIR_LOAD_CONFIG]
+    if lc_rva and lc_size >= 4:
+        lc = rva_to_off(sections, lc_rva)
+        lc_struct_size, = struct.unpack_from("<I", data, lc)
+        if lc_struct_size >= LC_GUARD_DISPATCH_OFF + 8:
+            for field in (LC_GUARD_CHECK_OFF, LC_GUARD_DISPATCH_OFF):
+                va, = struct.unpack_from("<Q", data, lc + field)
+                if va >= image_base and va - image_base < size_of_image:
+                    holes.append((va - image_base, 8))
+    if len(holes) > MAX_HOLES:
+        sys.exit("more loader holes than the driver tracks")
 
     def section_for(rva):
         for s in hashed:
@@ -116,13 +146,20 @@ def main():
             off = rva - s["va"]
             v, = struct.unpack_from("<Q", buf, off)
             struct.pack_into("<Q", buf, off, (v - image_base) & M64)
+        for h_rva, h_size in holes:
+            lo, hi = max(h_rva, s["va"]), min(h_rva + h_size, s["va"] + s["vsize"])
+            if lo < hi:
+                buf[lo - s["va"]:hi - s["va"]] = b"\x00" * (hi - lo)
         msg += struct.pack("<II", s["va"], s["vsize"]) + hashlib.sha256(buf).digest()
         print(f"section rva={s['va']:#08x} size={s['vsize']:#08x}")
 
     image_hash = hashlib.sha256(msg).digest()
-    attest = hashlib.sha256(ATTEST_LABEL + image_hash + struct.pack("<I", 0) + b"\x00" * 4).digest()
+    attest = hashlib.sha256(ATTEST_LABEL + image_hash + struct.pack("<I", 0) + b"\x00" * 4
+                            + struct.pack("<I", 0)).digest()
 
-    print(f"dir64 fixups in code : {len(relocs)}" + (f" (+{odd} non-dir64, driver will flag)" if odd else ""))
+    for h_rva, h_size in holes:
+        print(f"loader hole          : rva={h_rva:#08x} size={h_size:#x}")
+    print(f"dir64 fixups hashed  : {len(relocs)}" + (f" (+{odd} non-dir64, driver will flag)" if odd else ""))
     print(f"image hash           : {image_hash.hex()}")
     print(f"clean attest digest  : {attest.hex()}")
 

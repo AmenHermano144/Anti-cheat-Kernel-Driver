@@ -462,6 +462,7 @@ static VOID CorePollWorker(PVOID Context)
     KeSetTimer(&g_Core.HeartbeatTimer, due, NULL);
 
     PVOID objs[2] = { &g_Core.WorkerWakeEvent, &g_Core.HeartbeatTimer };
+    BOOLEAN latchSeen = FALSE;
 
     while (!InterlockedCompareExchange(&g_Core.StopRequested, 0, 0))
     {
@@ -519,6 +520,14 @@ static VOID CorePollWorker(PVOID Context)
             if (HandlerGateAllowed(AC_H_FORENSIC))   (VOID)ForensicGuardVerify();
             if (HandlerGateAllowed(AC_H_NTDLLDIFF))  (VOID)HostIntegrityVerify();
             (VOID)ChannelFlushPending();
+
+            // records are sealed when the companion pulls them, so the key
+            // has to outlive the tamper record by one tick. after that the
+            // live session dies; the latch in the attest blocks the next one.
+            ULONG latch = AcTamperLatchValue();
+            if (latch && latchSeen && InterlockedCompareExchange(&g_Core.SessionActive, 0, 0))
+                CryptoSessionEndForPid(g_Core.SessionPid);
+            latchSeen = latch != 0;
         }
 
         KeSetTimer(&g_Core.HeartbeatTimer, due, NULL);

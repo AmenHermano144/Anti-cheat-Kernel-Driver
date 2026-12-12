@@ -20,6 +20,12 @@ VOID     AcTamperOnViolation(ULONG reasonCode, PVOID extra);
 VOID     AcTamperOnViolationFromNmi(ULONG reasonCode, ULONG64 extra);
 BOOLEAN  AcTamperDrainNmiFlags(ULONG *outReason, ULONG64 *outObserved);
 
+// sticky bitmask of self-defense violations (our code, our iat, lstar, the
+// stack cookie). folded into the attest digest, so once set no new session
+// key can match the backend's clean value.
+ULONG    AcTamperLatchValue(VOID);
+BOOLEAN  AcTamperLatchHas(ULONG reasonCode);
+
 #define AC_TAMPER_REASON_LSTAR          0x1001
 #define AC_TAMPER_REASON_STACK          0x1002
 #define AC_TAMPER_REASON_DEBUGCTL       0x1003
@@ -47,3 +53,6 @@ BOOLEAN  AcTamperDrainNmiFlags(ULONG *outReason, ULONG64 *outObserved);
 #define AC_TAMPER_REASON_READINESS       0x1019
 #define AC_TAMPER_REASON_DXGK            0x101A
 #define AC_TAMPER_REASON_SELF_TEXT       0x101B
+#define AC_TAMPER_REASON_SELF_IAT        0x101C
+#define AC_TAMPER_REASON_UNBACKED_CALLER 0x101D
+#define AC_TAMPER_REASON_PT_TRACE        0x101E
