@@ -112,6 +112,9 @@
 #define WIRE_HANDLE_FLAG_THREAD      0x0001
 #define WIRE_HANDLE_FLAG_DUP         0x0002
 #define WIRE_HANDLE_FLAG_AC_CLIENT   0x0004
+#define WIRE_HANDLE_FLAG_RETRO       0x0008
+#define WIRE_HANDLE_FLAG_PARENT      0x0010
+#define WIRE_HANDLE_FLAG_ENFORCED    0x0020
 
 #define TRUST_SIGNAL_KIND_HEURISTIC   1
 #define TRUST_SIGNAL_KIND_INTEGRITY   2
@@ -197,6 +200,9 @@ typedef struct _WIRE_IMAGE_LOAD
 #define BYOVD_MATCH_SUBSTRING_MANUAL    0x00000001
 #define BYOVD_MATCH_SUBSTRING_LOL       0x00000002
 #define BYOVD_MATCH_SHA256_LOL          0x00000004
+#define BYOVD_MATCH_DEVICE_NAME         0x00000008
+#define BYOVD_MATCH_DEVICE_NO_OWNER     0x00000010
+#define BYOVD_MATCH_DEVICE_RENAMED      0x00000020
 #define BYOVD_MATCH_FILE_HASH_FAILED    0x00000100
 
 typedef struct _WIRE_BYOVD_HIT
@@ -306,7 +312,7 @@ typedef struct _WIRE_HANDLE_AUDIT
     ULONG   OriginalAccess;
     ULONG   StrippedAccess;
     ULONG   Flags;
-    ULONG   Reserved;
+    ULONG   HandleValue;
     USHORT  CallerImagePathLen;
     UCHAR   CallerImagePath[520];
 } WIRE_HANDLE_AUDIT, *PWIRE_HANDLE_AUDIT;
@@ -449,6 +455,10 @@ typedef struct _WIRE_HVCI_REPORT
     UCHAR   DebugMode;
     UCHAR   RequiredNotMet;
     CHAR    HypervisorVendor[16];
+    UCHAR   BcdReadable;
+    UCHAR   BcdTestSigning;
+    UCHAR   BcdNoIntegrityChecks;
+    UCHAR   BcdObjectCount;
 } WIRE_HVCI_REPORT, *PWIRE_HVCI_REPORT;
 
 typedef struct _WIRE_OS_VERSION_REPORT
@@ -779,6 +789,7 @@ typedef struct _WIRE_FILE_EVENT
 #define REG_EVT_RULE_EVT_CHANNEL      12
 #define REG_EVT_RULE_SCRIPTBLOCK      13
 #define REG_EVT_RULE_OWN_SERVICE      14
+#define REG_EVT_RULE_SXS_MANIFEST     15
 
 #define REG_EVT_OP_SET_VALUE          0x00000001
 #define REG_EVT_OP_DELETE_VALUE       0x00000002
@@ -789,6 +800,7 @@ typedef struct _WIRE_FILE_EVENT
 #define REG_EVT_FLAG_DWORD_VALID      0x00000001
 #define REG_EVT_FLAG_DISABLING        0x00000002
 #define REG_EVT_FLAG_KEY_TAMPER       0x00000004
+#define REG_EVT_FLAG_PRESENT_AT_BOOT  0x00000008
 
 typedef struct _WIRE_REG_EVENT
 {

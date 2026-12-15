@@ -215,6 +215,11 @@ PVOID AcImportsResolveNtExportByHash(ULONG64 nameHash)
     return g_NtBase ? FindExport(g_NtBase, nameHash) : NULL;
 }
 
+PVOID AcImportsResolveExportByHash(PVOID imageBase, ULONG64 nameHash)
+{
+    return FindExport(imageBase, nameHash);
+}
+
 NTSTATUS AcImportsFindModule(ULONG64 nameHash, PVOID *outBase, ULONG *outSize)
 {
     if (outBase) *outBase = NULL;

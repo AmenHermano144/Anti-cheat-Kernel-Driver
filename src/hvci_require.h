@@ -30,6 +30,15 @@
 #define HVCI_FLAG_HV_HIDDEN_FROM_CPUID  0x00010000
 #define HVCI_FLAG_REQUIRED_NOT_MET      0x00020000
 #define HVCI_FLAG_SUSPICIOUS            0x00040000
+#define HVCI_FLAG_BCD_READABLE          0x00080000
+#define HVCI_FLAG_BCD_TEST_SIGN         0x00100000
+#define HVCI_FLAG_BCD_NO_INTEGRITY      0x00200000
+#define HVCI_FLAG_BCD_CI_MISMATCH       0x00400000
+
+#define HVCI_FLAG_BCD_MASK              (HVCI_FLAG_BCD_TEST_SIGN | HVCI_FLAG_BCD_NO_INTEGRITY | HVCI_FLAG_BCD_CI_MISMATCH)
+
+#define HVCI_BCD_SRC_ELEMENT            0x01
+#define HVCI_BCD_SRC_LOADOPTIONS        0x02
 
 typedef struct _HVCI_REQUIRE_REPORT
 {
@@ -50,6 +59,10 @@ typedef struct _HVCI_REQUIRE_REPORT
     UCHAR   DebugMode;
     UCHAR   RequiredNotMet;
     CHAR    HypervisorVendor[16];
+    UCHAR   BcdReadable;
+    UCHAR   BcdTestSigning;
+    UCHAR   BcdNoIntegrityChecks;
+    UCHAR   BcdObjectCount;
 } HVCI_REQUIRE_REPORT, *PHVCI_REQUIRE_REPORT;
 
 NTSTATUS HvciRequireInit(VOID);

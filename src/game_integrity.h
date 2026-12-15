@@ -12,5 +12,6 @@ NTSTATUS GameIntegrityOnUserImageLoad(HANDLE ProcessId, PUNICODE_STRING FullImag
 BOOLEAN  GameIntegrityVerifyPeHeader(const UCHAR *imageBase, SIZE_T imageSize);
 
 BOOLEAN  GameIntegrityIsProtectedPid(HANDLE pid);
+BOOLEAN  GameIntegrityHasProtected(VOID);
 VOID     GameIntegrityOnProcessExit(HANDLE pid);
 BOOLEAN  GameIntegrityGetProtectedImageDir(HANDLE pid, WCHAR *outDir, SIZE_T outCapWchars);

@@ -43,6 +43,7 @@
 #include "forensic_guard.h"
 #include "host_integrity.h"
 #include "periph_guard.h"
+#include "handle_sweep.h"
 
 CORE_AC_GLOBAL g_Core;
 
@@ -182,6 +183,7 @@ static VOID CoreDeferredInit(PVOID Context)
     (VOID)HostIntegrityInit();
 
     (VOID)HookAuditInit();
+    (VOID)HandleSweepInit();
     (VOID)HookAuditRegisterCallbacks();
 
     (VOID)OverlayDetectInit();
@@ -498,6 +500,8 @@ static VOID CorePollWorker(PVOID Context)
             }
             if (HandlerGateAllowed(AC_H_PML4))       (VOID)Pml4Rescan();
             if (HandlerGateAllowed(AC_H_KLDR))       (VOID)KldrDiffScan();
+            if (HandlerGateAllowed(AC_H_BYOVD))      (VOID)ByovdScannerVerify();
+            if (HandlerGateAllowed(AC_H_HANDLESWEEP)) (VOID)HandleSweepVerify();
             if (HandlerGateAllowed(AC_H_EXECREGION)) (VOID)ExecRegionScanDiff();
             if (HandlerGateAllowed(AC_H_INPUTINTG))  (VOID)InputIntegrityVerify();
             if (HandlerGateAllowed(AC_H_ROOTKIT))    (VOID)TamperRootkitVerify();

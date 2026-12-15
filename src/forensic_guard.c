@@ -106,6 +106,15 @@ static const UCHAR kEncKeySbl[] = {
 };
 #define kSeedKeySbl 0xA00C03D3CE382079ULL
 
+// "\microsoft\windows\currentversion\sidebyside"
+static const UCHAR kEncKeySxs[] = {
+    0x57, 0x9D, 0xD2, 0x25, 0x03, 0x24, 0x5D, 0xBD, 0x43, 0x61, 0x0E, 0x01,
+    0x79, 0x9E, 0x98, 0x78, 0xEC, 0xA7, 0x2A, 0x08, 0xB6, 0xF2, 0xFC, 0x59,
+    0x32, 0x81, 0xA9, 0x7E, 0x08, 0xF5, 0x9E, 0x3F, 0x92, 0x8F, 0x63, 0xA4,
+    0xCE, 0x39, 0xFF, 0xF1, 0xE5, 0x13, 0xDF, 0x54
+};
+#define kSeedKeySxs 0xC8A1CFF79403CC61ULL
+
 // "\services\"
 static const UCHAR kEncKeyServices[] = {
     0x2E, 0x5F, 0xDA, 0x47, 0x0C, 0xD0, 0xD0, 0x31, 0x7D, 0x45
@@ -151,6 +160,13 @@ static const UCHAR kEncValSbl[] = {
     0xDE, 0x79, 0xE8, 0x6A, 0x6F, 0x91, 0x7D, 0x6D, 0x9D, 0xA2, 0x54, 0x0F
 };
 #define kSeedValSbl 0xA57C9B4DB76567E2ULL
+
+// "preferexternalmanifest"
+static const UCHAR kEncValSxsManifest[] = {
+    0x59, 0xFF, 0xB5, 0xE7, 0x85, 0xA5, 0x1A, 0x60, 0xC7, 0x35, 0x5D, 0x12,
+    0xF2, 0x7F, 0xCA, 0x04, 0xD5, 0xF5, 0x43, 0xD3, 0xC7, 0x1A
+};
+#define kSeedValSxsManifest 0x000B104E81E4F54CULL
 
 // "\Callback\SetSystemTime"
 static const UCHAR kEncSetSystemTime[] = {
@@ -217,7 +233,13 @@ static const FG_RULE_DEF kRules[] =
     { REG_EVT_RULE_PSSUSPEND,    FG_ENC(KeyPsSuspend),  FG_NOVAL,               FG_MATCH_SUBTREE, REG_EVT_OP_SET_VALUE,     FG_DIS_ANY },
     { REG_EVT_RULE_EVT_CHANNEL,  FG_ENC(KeyWinevt),     FG_ENC(ValEnabled),     FG_MATCH_SUBTREE, REG_EVT_OP_SET_VALUE,     FG_DIS_ZERO },
     { REG_EVT_RULE_SCRIPTBLOCK,  FG_ENC(KeySbl),        FG_ENC(ValSbl),         FG_MATCH_SUFFIX,  FG_OPS_VALUE,             FG_DIS_ZERO },
+    // makes the loader prefer foo.exe.manifest on disk over the embedded one:
+    // a dll redirection lane into the game that needs no injection at all.
+    // the suffix match also covers the wow6432node view
+    { REG_EVT_RULE_SXS_MANIFEST, FG_ENC(KeySxs),        FG_ENC(ValSxsManifest), FG_MATCH_SUFFIX,  REG_EVT_OP_SET_VALUE,     FG_DIS_NONZERO },
 };
+
+#define FG_SXS_RULE_INDEX (ARRAYSIZE(kRules) - 1)
 
 #define FG_RULE_COUNT ARRAYSIZE(kRules)
 
@@ -662,6 +684,46 @@ static NTSTATUS FgStartTimeWatch(VOID)
     return STATUS_SUCCESS;
 }
 
+// the callback only sees writes made after we loaded; a manifest redirect
+// planted earlier would otherwise never show up
+static VOID FgCheckSxsAtStart(const WCHAR *hivePrefix)
+{
+    WCHAR path[128];
+    SIZE_T pl = CoreStrLenW(hivePrefix);
+    SIZE_T kl = CoreStrLenW(g_RuleKey[FG_SXS_RULE_INDEX]);
+    if (pl + kl + 1 > ARRAYSIZE(path)) return;
+    RtlCopyMemory(path, hivePrefix, pl * sizeof(WCHAR));
+    RtlCopyMemory(path + pl, g_RuleKey[FG_SXS_RULE_INDEX], kl * sizeof(WCHAR));
+    path[pl + kl] = L'\0';
+
+    UNICODE_STRING keyName;
+    RtlInitUnicodeString(&keyName, path);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &keyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    HANDLE key = NULL;
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_READ, &oa))) return;
+
+    UNICODE_STRING valueName;
+    RtlInitUnicodeString(&valueName, g_RuleValue[FG_SXS_RULE_INDEX]);
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    ULONG ret = 0;
+    NTSTATUS s = ZwQueryValueKey(key, &valueName, KeyValuePartialInformation, buf, sizeof(buf), &ret);
+    ZwClose(key);
+    if (!NT_SUCCESS(s)) return;
+
+    PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+    if (info->Type != REG_DWORD || info->DataLength < sizeof(ULONG)) return;
+
+    ULONG dword = 0;
+    RtlCopyMemory(&dword, info->Data, sizeof(dword));
+    if (dword == 0) return;
+
+    FgReport(REG_EVT_RULE_SXS_MANIFEST, REG_EVT_OP_SET_VALUE,
+             REG_EVT_FLAG_DWORD_VALID | REG_EVT_FLAG_DISABLING | REG_EVT_FLAG_PRESENT_AT_BOOT,
+             &keyName, &valueName, REG_DWORD, dword);
+}
+
 NTSTATUS ForensicGuardStart(PDRIVER_OBJECT DriverObject)
 {
     if (InterlockedCompareExchange(&g_CmArmed, 0, 0) || g_TimeCbHandle) return STATUS_SUCCESS;
@@ -680,6 +742,9 @@ NTSTATUS ForensicGuardStart(PDRIVER_OBJECT DriverObject)
         if (kRules[i].ValEnc)
             CoreStrDecodeW(kRules[i].ValEnc, kRules[i].ValLen, kRules[i].ValSeed, g_RuleValue[i], FG_VALUE_CAP);
     }
+
+    FgCheckSxsAtStart(L"\\Registry\\Machine\\SOFTWARE");
+    FgCheckSxsAtStart(L"\\Registry\\Machine\\SOFTWARE\\WOW6432Node");
 
     UNICODE_STRING altitude;
     RtlInitUnicodeString(&altitude, L"320801.4210");

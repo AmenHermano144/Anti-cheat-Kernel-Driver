@@ -137,6 +137,7 @@
     <ClCompile Include="src\fs_filter.c" />
     <ClCompile Include="src\forensic_guard.c" />
     <ClCompile Include="src\host_integrity.c" />
+    <ClCompile Include="src\handle_sweep.c" />
     <ClCompile Include="src\periph_guard.c" />
     <ClCompile Include="src\hwid_history.c" />
     <ClCompile Include="src\ssdt_integrity.c" />
@@ -153,6 +154,7 @@
     <ClInclude Include="src\fs_filter.h" />
     <ClInclude Include="src\forensic_guard.h" />
     <ClInclude Include="src\host_integrity.h" />
+    <ClInclude Include="src\handle_sweep.h" />
     <ClInclude Include="src\periph_guard.h" />
     <ClInclude Include="src\strings.h" />
     <ClInclude Include="src\imports.h" />

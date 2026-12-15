@@ -92,6 +92,135 @@ static BOOLEAN HvciReadRegistryDword(PCWSTR keyPath, PCWSTR valueName, ULONG *ou
     return TRUE;
 }
 
+#define HVCI_BCD_MAX_OBJECTS      64
+#define HVCI_BCD_NAME_WCHARS      64
+#define HVCI_BCD_VALUE_BYTES      512
+
+// patching g_CiOptions at runtime changes what CodeIntegrityOptions reports
+// but not what the bootloader was told. reading the hive directly gives a
+// second opinion: 16000049 = testsigning, 16000048 = nointegritychecks,
+// 12000030 = loadoptions (DISABLE_INTEGRITY_CHECKS / TESTSIGNING).
+static BOOLEAN HvciQueryBcdValue(HANDLE objectsKey, PCUNICODE_STRING objectName, const WCHAR *element,
+                                 PKEY_VALUE_PARTIAL_INFORMATION info, ULONG infoBytes)
+{
+    WCHAR pathBuf[HVCI_BCD_NAME_WCHARS + 32];
+    static const WCHAR kElements[] = L"\\Elements\\";
+
+    SIZE_T on = objectName->Length / sizeof(WCHAR);
+    SIZE_T en = ARRAYSIZE(kElements) - 1;
+    SIZE_T ln = CoreStrLenW(element);
+    if (on + en + ln + 1 > ARRAYSIZE(pathBuf)) return FALSE;
+
+    RtlCopyMemory(pathBuf, objectName->Buffer, on * sizeof(WCHAR));
+    RtlCopyMemory(pathBuf + on, kElements, en * sizeof(WCHAR));
+    RtlCopyMemory(pathBuf + on + en, element, ln * sizeof(WCHAR));
+    pathBuf[on + en + ln] = 0;
+
+    UNICODE_STRING path;
+    RtlInitUnicodeString(&path, pathBuf);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, objectsKey, NULL);
+
+    HANDLE key = NULL;
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_READ, &oa))) return FALSE;
+
+    UNICODE_STRING vn;
+    RtlInitUnicodeString(&vn, L"Element");
+    ULONG ret = 0;
+    NTSTATUS s = ZwQueryValueKey(key, &vn, KeyValuePartialInformation, info, infoBytes, &ret);
+    ZwClose(key);
+    return NT_SUCCESS(s) && info->DataLength > 0;
+}
+
+static BOOLEAN HvciBcdBoolSet(PKEY_VALUE_PARTIAL_INFORMATION info)
+{
+    if (info->Type != REG_BINARY && info->Type != REG_DWORD) return FALSE;
+    for (ULONG i = 0; i < info->DataLength; i++)
+        if (info->Data[i]) return TRUE;
+    return FALSE;
+}
+
+static BOOLEAN HvciWideContainsI(const WCHAR *hay, SIZE_T hayLen, const WCHAR *needleUpper)
+{
+    SIZE_T nl = CoreStrLenW(needleUpper);
+    if (nl == 0 || nl > hayLen) return FALSE;
+    for (SIZE_T i = 0; i + nl <= hayLen; i++)
+    {
+        SIZE_T j = 0;
+        for (; j < nl; j++)
+        {
+            WCHAR c = hay[i + j];
+            if (c >= L'a' && c <= L'z') c = (WCHAR)(c - 32);
+            if (c != needleUpper[j]) break;
+        }
+        if (j == nl) return TRUE;
+    }
+    return FALSE;
+}
+
+static VOID HvciReadBcd(HVCI_REQUIRE_REPORT *rep)
+{
+    UNICODE_STRING objectsPath;
+    RtlInitUnicodeString(&objectsPath, L"\\Registry\\Machine\\BCD00000000\\Objects");
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &objectsPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    HANDLE objects = NULL;
+    if (!NT_SUCCESS(ZwOpenKey(&objects, KEY_READ, &oa))) return;
+
+    rep->BcdReadable = TRUE;
+    rep->Flags |= HVCI_FLAG_BCD_READABLE;
+
+    UCHAR keyBuf[sizeof(KEY_BASIC_INFORMATION) + HVCI_BCD_NAME_WCHARS * sizeof(WCHAR)];
+    UCHAR valBuf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + HVCI_BCD_VALUE_BYTES];
+    PKEY_BASIC_INFORMATION kbi = (PKEY_BASIC_INFORMATION)keyBuf;
+    PKEY_VALUE_PARTIAL_INFORMATION val = (PKEY_VALUE_PARTIAL_INFORMATION)valBuf;
+
+    ULONG count = 0;
+    for (ULONG idx = 0; idx < HVCI_BCD_MAX_OBJECTS; idx++)
+    {
+        ULONG ret = 0;
+        RtlZeroMemory(keyBuf, sizeof(keyBuf));
+        NTSTATUS s = ZwEnumerateKey(objects, idx, KeyBasicInformation, kbi, sizeof(keyBuf), &ret);
+        if (s == STATUS_NO_MORE_ENTRIES) break;
+        if (!NT_SUCCESS(s)) continue;
+        count++;
+
+        UNICODE_STRING name;
+        name.Buffer = kbi->Name;
+        name.Length = (USHORT)kbi->NameLength;
+        name.MaximumLength = (USHORT)kbi->NameLength;
+
+        if (HvciQueryBcdValue(objects, &name, L"16000049", val, sizeof(valBuf)) && HvciBcdBoolSet(val))
+            rep->BcdTestSigning |= HVCI_BCD_SRC_ELEMENT;
+
+        if (HvciQueryBcdValue(objects, &name, L"16000048", val, sizeof(valBuf)) && HvciBcdBoolSet(val))
+            rep->BcdNoIntegrityChecks |= HVCI_BCD_SRC_ELEMENT;
+
+        if (HvciQueryBcdValue(objects, &name, L"12000030", val, sizeof(valBuf)) && val->Type == REG_SZ)
+        {
+            SIZE_T wlen = val->DataLength / sizeof(WCHAR);
+            const WCHAR *opts = (const WCHAR *)val->Data;
+            if (HvciWideContainsI(opts, wlen, L"DISABLE_INTEGRITY_CHECKS"))
+                rep->BcdNoIntegrityChecks |= HVCI_BCD_SRC_LOADOPTIONS;
+            if (HvciWideContainsI(opts, wlen, L"TESTSIGNING"))
+                rep->BcdTestSigning |= HVCI_BCD_SRC_LOADOPTIONS;
+        }
+    }
+    ZwClose(objects);
+
+    rep->BcdObjectCount = (UCHAR)min(count, 0xFF);
+    if (rep->BcdTestSigning)       rep->Flags |= HVCI_FLAG_BCD_TEST_SIGN | HVCI_FLAG_SUSPICIOUS;
+    if (rep->BcdNoIntegrityChecks) rep->Flags |= HVCI_FLAG_BCD_NO_INTEGRITY | HVCI_FLAG_SUSPICIOUS;
+
+    // the kernel claims a relaxed ci mode the boot config never asked for:
+    // that bit came from a runtime patch, not from bcdedit
+    if (rep->CiReadable && rep->TestSigning && !rep->BcdTestSigning && !rep->BcdNoIntegrityChecks)
+    {
+        rep->Flags |= HVCI_FLAG_BCD_CI_MISMATCH | HVCI_FLAG_SUSPICIOUS;
+    }
+}
+
 static VOID HvciQueryHypervisor(BOOLEAN *outPresent, CHAR outVendor[13])
 {
     int info[4] = { 0, 0, 0, 0 };
@@ -140,6 +269,10 @@ static VOID HvciEmitWireReport(const HVCI_REQUIRE_REPORT *rep)
     w.DebugMode             = rep->DebugMode;
     w.RequiredNotMet        = rep->RequiredNotMet;
     RtlCopyMemory(w.HypervisorVendor, rep->HypervisorVendor, sizeof(w.HypervisorVendor));
+    w.BcdReadable           = rep->BcdReadable;
+    w.BcdTestSigning        = rep->BcdTestSigning;
+    w.BcdNoIntegrityChecks  = rep->BcdNoIntegrityChecks;
+    w.BcdObjectCount        = rep->BcdObjectCount;
 
     (VOID)EventsReportHvciReport(&w);
 }
@@ -264,6 +397,8 @@ static NTSTATUS HvciCollect(HVCI_REQUIRE_REPORT *rep)
         rep->Flags |= HVCI_FLAG_REG_HVCI_ENABLED;
     }
 
+    HvciReadBcd(rep);
+
     ULONG stateFlags = rep->Flags;
     rep->State = HvciClassify(rep, &stateFlags);
     rep->Flags = stateFlags;
@@ -354,6 +489,13 @@ NTSTATUS HvciRequireVerify(VOID)
         drifted = TRUE;
     }
     if (rep.State != baselineState)
+    {
+        rep.Flags |= HVCI_FLAG_STATE_DRIFT | HVCI_FLAG_SUSPICIOUS;
+        drifted = TRUE;
+    }
+    // bcdedit /set testsigning mid-session doesn't touch the live ci state;
+    // the baseline is usually already suspicious (hvci off), so compare bits
+    if ((rep.Flags ^ baselineFlags) & HVCI_FLAG_BCD_MASK)
     {
         rep.Flags |= HVCI_FLAG_STATE_DRIFT | HVCI_FLAG_SUSPICIOUS;
         drifted = TRUE;

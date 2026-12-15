@@ -26,7 +26,10 @@ static AC_GATE_STATE g_Gate;
 // build first. they stay dark until a signed push turns them on. ntdll diff
 // also trips on av/edr products that hook user-mode ntdll, so it needs a
 // per-fleet allowlist before it can ship on.
-static const AC_HANDLER_ID kDefaultOff[] = { AC_H_HVTRAP, AC_H_NTDLLDIFF };
+// retro strip writes GrantedAccessBits straight into foreign handle tables
+// through an undocumented entry layout; the sweep reports either way, the
+// write waits for a signed push once the layout is confirmed per build.
+static const AC_HANDLER_ID kDefaultOff[] = { AC_H_HVTRAP, AC_H_NTDLLDIFF, AC_H_RETROSTRIP };
 
 static VOID HandlerGateSetDefaults(UCHAR flags[AC_GATE_FLAG_BYTES])
 {

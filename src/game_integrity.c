@@ -5,19 +5,44 @@
 #include "strings.h"
 #include "events.h"
 #include "pml4_scan.h"
+#include "imports.h"
 
+#define GI_HASH_CI_DLL                  0xAB211B84B9B4185BULL
+#define GI_HASH_CiValidateFileObject    0x8FA8FE46F647D23EULL
+#define GI_HASH_CiFreePolicyInfo        0xC25962B70EEEDED9ULL
+
+#define GI_CI_DIGEST_BYTES              64
+
+typedef struct _CI_POLICY_INFO
+{
+    ULONG         StructSize;
+    NTSTATUS      VerificationStatus;
+    ULONG         Flags;
+    PVOID         CertChainInfo;
+    LARGE_INTEGER RevocationTime;
+    LARGE_INTEGER NotBeforeTime;
+    LARGE_INTEGER NotAfterTime;
+} CI_POLICY_INFO, *PCI_POLICY_INFO;
+
+// ci.dll layout since 1803: two policy infos (signer, timestamp authority),
+// the signing time and an out digest the caller has to provide room for
 typedef NTSTATUS (NTAPI *CI_VALIDATE_FILE_OBJECT_FN)(
-    PFILE_OBJECT FileObject,
-    ULONG Arg2,
-    ULONG Arg3,
-    PVOID Arg4,
-    PVOID Arg5,
-    PVOID Arg6,
-    PVOID Arg7);
+    PFILE_OBJECT    FileObject,
+    LONG            Reserved1,
+    LONG            Reserved2,
+    PCI_POLICY_INFO SignerPolicy,
+    PCI_POLICY_INFO TimestampPolicy,
+    PLARGE_INTEGER  SigningTime,
+    PUCHAR          DigestBuffer,
+    PLONG           DigestSize,
+    PLONG           DigestAlgorithm);
+
+typedef PVOID (NTAPI *CI_FREE_POLICY_INFO_FN)(PCI_POLICY_INFO PolicyInfo);
 
 typedef struct _CI_VALIDATE_FILE_OBJECT_SIG
 {
     CI_VALIDATE_FILE_OBJECT_FN CiValidateFileObject;
+    CI_FREE_POLICY_INFO_FN     CiFreePolicyInfo;
 } CI_VALIDATE_FILE_OBJECT_SIG, *PCI_VALIDATE_FILE_OBJECT_SIG;
 
 typedef struct _GAME_PROTECTED_ENTRY
@@ -46,10 +71,83 @@ NTSTATUS GameIntegrityInit(VOID)
 {
     EnsureProtectedInit();
     RtlZeroMemory(&g_CiShim, sizeof(g_CiShim));
-    UNICODE_STRING name;
-    RtlInitUnicodeString(&name, L"CiValidateFileObject");
-    g_CiShim.CiValidateFileObject = (CI_VALIDATE_FILE_OBJECT_FN)MmGetSystemRoutineAddress(&name);
+
+    // MmGetSystemRoutineAddress only searches nt and hal, so the ci exports
+    // have to come straight out of ci.dll's export table
+    PVOID ciBase = NULL;
+    if (!NT_SUCCESS(AcImportsFindModule(GI_HASH_CI_DLL, &ciBase, NULL)) || !ciBase)
+        return STATUS_SUCCESS;
+
+    PVOID validate = AcImportsResolveExportByHash(ciBase, GI_HASH_CiValidateFileObject);
+    PVOID freeInfo = AcImportsResolveExportByHash(ciBase, GI_HASH_CiFreePolicyInfo);
+    if (!validate || !freeInfo)
+    {
+        CORE_LOG("ci exports missing: validate=%p free=%p", validate, freeInfo);
+        return STATUS_SUCCESS;
+    }
+
+    g_CiShim.CiFreePolicyInfo = (CI_FREE_POLICY_INFO_FN)freeInfo;
+    g_CiShim.CiValidateFileObject = (CI_VALIDATE_FILE_OBJECT_FN)validate;
     return STATUS_SUCCESS;
+}
+
+// catalog-signed os binaries carry no embedded signature and always fail
+// CiValidateFileObject, so only images outside the windows tree are checked
+static BOOLEAN PathUnderWindowsDir(PUNICODE_STRING path)
+{
+    static const WCHAR kWin[] = L"\\windows\\";
+    const SIZE_T nLen = ARRAYSIZE(kWin) - 1;
+    SIZE_T wlen = path->Length / sizeof(WCHAR);
+    if (wlen < nLen) return FALSE;
+
+    for (SIZE_T i = 0; i + nLen <= wlen; i++)
+    {
+        SIZE_T j = 0;
+        for (; j < nLen; j++)
+        {
+            WCHAR c = path->Buffer[i + j];
+            if (c >= L'A' && c <= L'Z') c = (WCHAR)(c + 32);
+            if (c != kWin[j]) break;
+        }
+        if (j == nLen) return TRUE;
+    }
+    return FALSE;
+}
+
+static NTSTATUS ValidateImageSignature(PFILE_OBJECT fileObject)
+{
+    CI_POLICY_INFO signer;
+    CI_POLICY_INFO timestamp;
+    LARGE_INTEGER  signingTime;
+    UCHAR          digest[GI_CI_DIGEST_BYTES];
+    LONG           digestSize = sizeof(digest);
+    LONG           digestAlg = 0;
+
+    RtlZeroMemory(&signer, sizeof(signer));
+    RtlZeroMemory(&timestamp, sizeof(timestamp));
+    signingTime.QuadPart = 0;
+
+    NTSTATUS vs;
+    __try
+    {
+        vs = g_CiShim.CiValidateFileObject(fileObject, 0, 0, &signer, &timestamp,
+                                           &signingTime, digest, &digestSize, &digestAlg);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        vs = GetExceptionCode();
+    }
+
+    __try
+    {
+        g_CiShim.CiFreePolicyInfo(&signer);
+        g_CiShim.CiFreePolicyInfo(&timestamp);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+
+    return vs;
 }
 
 VOID GameIntegrityShutdown(VOID)
@@ -169,6 +267,21 @@ BOOLEAN GameIntegrityIsProtectedPid(HANDLE pid)
     return hit;
 }
 
+BOOLEAN GameIntegrityHasProtected(VOID)
+{
+    if (!InterlockedCompareExchange(&g_ProtectedInit, 0, 0)) return FALSE;
+
+    BOOLEAN any = FALSE;
+    KIRQL irql;
+    KeAcquireSpinLock(&g_ProtectedLock, &irql);
+    for (ULONG i = 0; i < GAME_INTG_MAX_PROTECTED; i++)
+    {
+        if (g_Protected[i].InUse) { any = TRUE; break; }
+    }
+    KeReleaseSpinLock(&g_ProtectedLock, irql);
+    return any;
+}
+
 VOID GameIntegrityOnProcessExit(HANDLE pid)
 {
     if (!pid) return;
@@ -228,20 +341,18 @@ NTSTATUS GameIntegrityOnUserImageLoad(HANDLE ProcessId, PUNICODE_STRING FullImag
     RtlCopyMemory(rec.ImagePath, FullImageName->Buffer, nb);
     (VOID)ChannelEnqueueRecord(WIRE_REC_IMAGE_LOAD, &rec, sizeof(rec));
 
-    if (ImageInfo->ExtendedInfoPresent && g_CiShim.CiValidateFileObject)
+    // hashing every dll of every process system-wide would stall image loads
+    // for nothing; only the protected game's own images are worth the cost
+    BOOLEAN isGameImage = PathMatchesWatchedProcess(FullImageName);
+    BOOLEAN inGame = isGameImage || GameIntegrityIsProtectedPid(ProcessId);
+
+    if (inGame && ImageInfo->ExtendedInfoPresent && g_CiShim.CiValidateFileObject &&
+        !PathUnderWindowsDir(FullImageName))
     {
         PIMAGE_INFO_EX ex = CONTAINING_RECORD(ImageInfo, IMAGE_INFO_EX, ImageInfo);
         if (ex->FileObject)
         {
-            NTSTATUS vs = STATUS_SUCCESS;
-            __try
-            {
-                vs = g_CiShim.CiValidateFileObject(ex->FileObject, 0, 0, NULL, NULL, NULL, NULL);
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                vs = GetExceptionCode();
-            }
+            NTSTATUS vs = ValidateImageSignature(ex->FileObject);
             if (!NT_SUCCESS(vs))
             {
                 (VOID)EventsReportSignatureReject(ProcessId, (ULONG64)ImageInfo->ImageBase,
@@ -250,7 +361,7 @@ NTSTATUS GameIntegrityOnUserImageLoad(HANDLE ProcessId, PUNICODE_STRING FullImag
         }
     }
 
-    if (PathMatchesWatchedProcess(FullImageName))
+    if (isGameImage)
     {
         RegisterProtectedPid(ProcessId, FullImageName);
         (VOID)Pml4RegisterGameProcessByPid(ProcessId);

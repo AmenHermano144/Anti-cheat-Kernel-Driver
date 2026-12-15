@@ -204,4 +204,5 @@ NTSTATUS AcImportsResolve(PDRIVER_OBJECT DriverObject);
 PVOID    AcImportsGetNtBase(VOID);
 ULONG    AcImportsGetNtSize(VOID);
 PVOID    AcImportsResolveNtExportByHash(ULONG64 nameHash);
+PVOID    AcImportsResolveExportByHash(PVOID imageBase, ULONG64 nameHash);
 NTSTATUS AcImportsFindModule(ULONG64 nameHash, PVOID *outBase, ULONG *outSize);
