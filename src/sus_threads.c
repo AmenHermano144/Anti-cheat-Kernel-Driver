@@ -284,6 +284,123 @@ static VOID EvaluateProcess(PCORE_SYSTEM_PROCESS_INFORMATION proc, ULONG tick)
     CoreFree(mods.Ranges, CORE_AC_POOL_TAG_SCAN);
 }
 
+#define ST_SYSTEM_PID           ((HANDLE)4)
+#define ST_KERNEL_VA_FLOOR      0xFFFF800000000000ULL
+#define ST_SYS_SEEN_SLOTS       128
+#define ST_PROLOGUE_BYTES       16
+
+static ULONG64 g_SysSeen[ST_SYS_SEEN_SLOTS];
+static ULONG   g_SysSeenNext = 0;
+
+static BOOLEAN KernelAddrBacked(ULONG64 addr)
+{
+    PVOID owner = NULL;
+    return RtlPcToFileHeader((PVOID)addr, &owner) != NULL;
+}
+
+static BOOLEAN ReadKernel(ULONG64 addr, PVOID out, SIZE_T len)
+{
+    if (!AcMmCopyMemory) return FALSE;
+    MM_COPY_ADDRESS src;
+    src.VirtualAddress = (PVOID)addr;
+    SIZE_T copied = 0;
+    return NT_SUCCESS(AcMmCopyMemory(out, src, len, MM_COPY_MEMORY_VIRTUAL, &copied)) && copied == len;
+}
+
+// mappers that want a backed start address point PsCreateSystemThread at a
+// jmp gadget inside a signed driver. the start passes RtlPcToFileHeader but
+// the first instruction hands control straight to pool.
+static BOOLEAN StartIsTrampoline(ULONG64 start)
+{
+    UCHAR b[ST_PROLOGUE_BYTES];
+    if (!ReadKernel(start, b, sizeof(b))) return FALSE;
+
+    if (b[0] == 0xFF && b[1] >= 0xE0 && b[1] <= 0xE7) return TRUE;
+    if (b[0] == 0x41 && b[1] == 0xFF && b[2] >= 0xE0 && b[2] <= 0xE7) return TRUE;
+
+    // mov r64, imm64 ; jmp r64
+    if ((b[0] == 0x48 || b[0] == 0x49) && b[1] >= 0xB8 && b[1] <= 0xBF)
+    {
+        UCHAR j = (b[10] == 0x41) ? 11 : 10;
+        if (b[j] == 0xFF && b[j + 1] >= 0xE0 && b[j + 1] <= 0xE7) return TRUE;
+    }
+
+    if (b[0] == 0xE9)
+    {
+        LONG rel = *(LONG UNALIGNED *)&b[1];
+        return !KernelAddrBacked(start + 5 + (LONG64)rel);
+    }
+
+    if (b[0] == 0xFF && b[1] == 0x25)
+    {
+        LONG disp = *(LONG UNALIGNED *)&b[2];
+        ULONG64 slot = start + 6 + (LONG64)disp;
+        ULONG64 target = 0;
+        return ReadKernel(slot, &target, sizeof(target)) && target && !KernelAddrBacked(target);
+    }
+    return FALSE;
+}
+
+static BOOLEAN SysThreadAlreadyReported(ULONG64 tid, ULONG64 start)
+{
+    ULONG64 key = (tid << 32) ^ start;
+    for (ULONG i = 0; i < ST_SYS_SEEN_SLOTS; i++)
+        if (g_SysSeen[i] == key) return TRUE;
+
+    g_SysSeen[g_SysSeenNext] = key;
+    g_SysSeenNext = (g_SysSeenNext + 1) % ST_SYS_SEEN_SLOTS;
+    return FALSE;
+}
+
+static ULONG ClassifyKernelStart(ULONG64 addr, ULONG unbackedFlag)
+{
+    if (addr < ST_KERNEL_VA_FLOOR) return 0;
+    if (!KernelAddrBacked(addr)) return unbackedFlag;
+    return StartIsTrampoline(addr) ? ST_FLAG_TRAMPOLINE : 0;
+}
+
+// a system thread living outside every loaded image is the textbook shape of
+// a manually mapped driver. which of the two start fields carries the real
+// routine differs by how the thread was created, so both are checked.
+static VOID EvaluateSystemProcess(PCORE_SYSTEM_PROCESS_INFORMATION proc)
+{
+    PCORE_SYSTEM_EXTENDED_THREAD_INFORMATION threads =
+        (PCORE_SYSTEM_EXTENDED_THREAD_INFORMATION)(proc + 1);
+
+    for (ULONG i = 0; i < proc->NumberOfThreads; i++)
+    {
+        PCORE_SYSTEM_EXTENDED_THREAD_INFORMATION t = &threads[i];
+        ULONG64 tid = (ULONG64)(ULONG_PTR)t->ThreadInfo.ClientId.UniqueThread;
+        if (!tid) continue;
+
+        ULONG64 startAddr      = (ULONG64)(ULONG_PTR)t->ThreadInfo.StartAddress;
+        ULONG64 win32StartAddr = (ULONG64)(ULONG_PTR)t->Win32StartAddress;
+
+        ULONG flags = ClassifyKernelStart(startAddr, ST_FLAG_UNBACKED_START) |
+                      ClassifyKernelStart(win32StartAddr, ST_FLAG_UNBACKED_WIN32);
+        if (!flags) continue;
+        if (SysThreadAlreadyReported(tid, startAddr ^ win32StartAddr)) continue;
+
+        flags |= ST_FLAG_SYSTEM_THREAD | ST_FLAG_SUSPICIOUS;
+
+        WIRE_SUS_THREAD rec;
+        RtlZeroMemory(&rec, sizeof(rec));
+        rec.ProcessId         = (ULONG64)(ULONG_PTR)ST_SYSTEM_PID;
+        rec.ThreadId          = tid;
+        rec.StartAddress      = startAddr;
+        rec.Win32StartAddress = win32StartAddr;
+        rec.CreateTime        = (ULONG64)t->ThreadInfo.CreateTime.QuadPart;
+        rec.WaitReason        = t->ThreadInfo.WaitReason;
+        rec.ThreadState       = t->ThreadInfo.ThreadState;
+        rec.Flags             = flags;
+        RtlCopyMemory(rec.ImageName, "System", sizeof("System"));
+
+        (VOID)EventsReportSusThread(&rec);
+        (VOID)EventsReportTamper(AC_TAMPER_REASON_SYSTEM_THREAD, (PVOID)(ULONG_PTR)tid);
+        InterlockedOr(&g_Flag, (LONG)flags);
+    }
+}
+
 NTSTATUS SusThreadsVerify(VOID)
 {
     if (!InterlockedCompareExchange(&g_Initialized, 0, 0)) return STATUS_DEVICE_NOT_READY;
@@ -300,7 +417,8 @@ NTSTATUS SusThreadsVerify(VOID)
     while (guard++ < 65536)
     {
         PCORE_SYSTEM_PROCESS_INFORMATION proc = (PCORE_SYSTEM_PROCESS_INFORMATION)cursor;
-        EvaluateProcess(proc, tick);
+        if (proc->UniqueProcessId == ST_SYSTEM_PID) EvaluateSystemProcess(proc);
+        else EvaluateProcess(proc, tick);
 
         if (proc->NextEntryOffset == 0) break;
         cursor += proc->NextEntryOffset;

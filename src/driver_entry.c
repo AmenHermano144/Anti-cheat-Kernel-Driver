@@ -44,6 +44,7 @@
 #include "host_integrity.h"
 #include "periph_guard.h"
 #include "handle_sweep.h"
+#include "hal_dispatch.h"
 
 CORE_AC_GLOBAL g_Core;
 
@@ -245,6 +246,7 @@ static VOID CoreDeferredInit(PVOID Context)
     // imports resolved so the hot nt* exports can be looked up.
     (VOID)SsdtIntegrityInit();
     (VOID)SsdtIntegrityBaseline();
+    (VOID)HalDispatchGuardBaseline();
 
     // dxgk baseline is lazy — dxgkrnl is usually not resident yet at this
     // point. init stores the name hash; baseline retries from the
@@ -519,10 +521,13 @@ static VOID CorePollWorker(PVOID Context)
             if (HandlerGateAllowed(AC_H_VHD))        (VOID)VhdDetectVerify();
             if (HandlerGateAllowed(AC_H_ENV))        (VOID)HvProbeVerify();
             if (HandlerGateAllowed(AC_H_SSDT))       (VOID)SsdtIntegrityVerify();
+            if (HandlerGateAllowed(AC_H_HALDISPATCH)) (VOID)HalDispatchGuardVerify();
             if (HandlerGateAllowed(AC_H_DXGK))       (VOID)DxgkGuardVerify();
             if (HandlerGateAllowed(AC_H_HVDEEP))     (VOID)HvDeepVerify();
             if (HandlerGateAllowed(AC_H_FORENSIC))   (VOID)ForensicGuardVerify();
             if (HandlerGateAllowed(AC_H_NTDLLDIFF))  (VOID)HostIntegrityVerify();
+            // last, so the nmis sent at the top of the tick have long landed
+            if (HandlerGateAllowed(AC_H_NMISAMPLE))  (VOID)NmiWatchdogDrainSamples();
             (VOID)ChannelFlushPending();
 
             // records are sealed when the companion pulls them, so the key

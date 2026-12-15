@@ -3,6 +3,8 @@
 #include "events.h"
 #include "kldr.h"
 #include "anti_tamper.h"
+#include "channels.h"
+#include "handler_gate.h"
 
 #define INPUT_INTG_MAX_SLOTS   32
 #define INPUT_INTG_CLASS_MOUSE 0
@@ -165,6 +167,184 @@ static VOID DiscoverClass(const WCHAR *upperName, const WCHAR *classDriverName, 
     ObDereferenceObject(upperDrv);
 }
 
+#define INPUT_FILTER_SEEN_SLOTS   128
+#define INPUT_STACK_MAX_DEPTH     16
+#define INPUT_CLASS_ENUM_CAP      32
+
+typedef struct _INPUT_LDR_ENTRY
+{
+    LIST_ENTRY     InLoadOrderLinks;
+    PVOID          ExceptionTable;
+    ULONG          ExceptionTableSize;
+    PVOID          GpValue;
+    PVOID          NonPagedDebugInfo;
+    PVOID          DllBase;
+    PVOID          EntryPoint;
+    ULONG          SizeOfImage;
+    UNICODE_STRING FullDllName;
+    UNICODE_STRING BaseDllName;
+} INPUT_LDR_ENTRY, *PINPUT_LDR_ENTRY;
+
+// the in-box drivers that legitimately sit in a mouse/keyboard stack. vendor
+// filters (logitech, razer, synaptics, vm tools) are not listed on purpose:
+// they get reported at baseline with low weight and the fleet decides.
+static const WCHAR *g_InputStackAllow[] =
+{
+    L"mouclass", L"kbdclass", L"mouhid", L"kbdhid", L"i8042prt",
+    L"hidusb", L"hidclass", L"hidi2c", L"hidbth", L"hidbthle",
+    L"mshidkmdf", L"mshidumdf", L"hidspi", L"hidspicx", L"hidinterrupt",
+    L"usbccgp", L"usbhub3", L"usbxhci", L"usbhub", L"usbehci",
+    L"acpi", L"pci", L"pnpmanager", L"termdd", L"rdpbus",
+    L"vmbus", L"hyperkbd", L"umbus", L"wudfrd", L"swenum",
+    L"bthenum", L"bthport", L"bthusb", L"bthleenum", L"msgpioclx",
+};
+
+static ULONG64 g_FilterSeen[INPUT_FILTER_SEEN_SLOTS];
+static ULONG   g_FilterSeenCount = 0;
+static BOOLEAN g_FilterBaselineDone = FALSE;
+
+static BOOLEAN DriverNameAllowed(PDRIVER_OBJECT drv)
+{
+    PCUNICODE_STRING full = &drv->DriverName;
+    SIZE_T wlen = full->Length / sizeof(WCHAR);
+    SIZE_T start = 0;
+    for (SIZE_T i = 0; i < wlen; i++)
+        if (full->Buffer[i] == L'\\') start = i + 1;
+    SIZE_T nlen = wlen - start;
+
+    for (ULONG a = 0; a < ARRAYSIZE(g_InputStackAllow); a++)
+    {
+        const WCHAR *allow = g_InputStackAllow[a];
+        SIZE_T i = 0;
+        for (; i < nlen && allow[i]; i++)
+        {
+            WCHAR c = full->Buffer[start + i];
+            if (c >= L'A' && c <= L'Z') c = (WCHAR)(c + 32);
+            if (c != allow[i]) break;
+        }
+        if (i == nlen && allow[i] == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+// keyed on the driver alone: hot-plugging a second mouse that uses the same
+// vendor filter must not look like a fresh attach
+static BOOLEAN FilterAlreadySeen(PDRIVER_OBJECT drv)
+{
+    ULONG64 key = (ULONG64)(ULONG_PTR)drv;
+    for (ULONG i = 0; i < g_FilterSeenCount; i++)
+        if (g_FilterSeen[i] == key) return TRUE;
+    if (g_FilterSeenCount < INPUT_FILTER_SEEN_SLOTS) g_FilterSeen[g_FilterSeenCount++] = key;
+    return FALSE;
+}
+
+static VOID ReportFilter(UCHAR classId, PDEVICE_OBJECT classDev, PDEVICE_OBJECT filterDev,
+                         UCHAR depth, BOOLEAN aboveClass)
+{
+    PDRIVER_OBJECT drv = filterDev->DriverObject;
+
+    WIRE_INPUT_FILTER rec;
+    RtlZeroMemory(&rec, sizeof(rec));
+    rec.ClassDevice = (ULONG64)classDev;
+    rec.FilterDevice = (ULONG64)filterDev;
+    rec.DriverStart = (ULONG64)drv->DriverStart;
+    rec.DriverSize = drv->DriverSize;
+    rec.DeviceClass = classId;
+    rec.Depth = depth;
+    rec.Flags = g_FilterBaselineDone ? INPUT_FILTER_FLAG_NEW : INPUT_FILTER_FLAG_BASELINE;
+    rec.Flags |= aboveClass ? INPUT_FILTER_FLAG_ABOVE_CLASS : INPUT_FILTER_FLAG_BELOW_CLASS;
+
+    PVOID owner = NULL;
+    BOOLEAN backed = drv->DriverStart && RtlPcToFileHeader(drv->DriverStart, &owner);
+    if (!backed) rec.Flags |= INPUT_FILTER_FLAG_UNBACKED;
+
+    __try
+    {
+        USHORT nb = drv->DriverName.Length;
+        if (nb > sizeof(rec.DriverName)) nb = sizeof(rec.DriverName);
+        RtlCopyMemory(rec.DriverName, drv->DriverName.Buffer, nb);
+        rec.DriverNameLen = nb;
+
+        PINPUT_LDR_ENTRY ldr = (PINPUT_LDR_ENTRY)drv->DriverSection;
+        if (ldr && ldr->FullDllName.Buffer && ldr->FullDllName.Length)
+        {
+            nb = ldr->FullDllName.Length;
+            if (nb > sizeof(rec.ImagePath)) nb = sizeof(rec.ImagePath);
+            RtlCopyMemory(rec.ImagePath, ldr->FullDllName.Buffer, nb);
+            rec.ImagePathLen = nb;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        rec.ImagePathLen = 0;
+    }
+
+    (VOID)ChannelEnqueueRecord(WIRE_REC_INPUT_FILTER, &rec, sizeof(rec));
+
+    if (!backed)
+    {
+        (VOID)EventsReportTamper(AC_TAMPER_REASON_INPUT_FILTER, drv->DriverStart);
+    }
+    else if (g_FilterBaselineDone)
+    {
+        // a filter that attaches mid-session is how kernel input injectors
+        // usually arrive; a vendor filter would have been there since boot
+        (VOID)EventsEmitTrustSignal(AC_H_INPUTINTG, TRUST_SIGNAL_KIND_HEURISTIC,
+                                    TRUST_SEVERITY_MEDIUM, TRUST_CONFIDENCE_MEDIUM,
+                                    ((ULONG64)classId << 8) | depth, rec.DriverStart);
+    }
+}
+
+static VOID WalkClassStack(UCHAR classId, PDEVICE_OBJECT classDev)
+{
+    PDEVICE_OBJECT cur = IoGetAttachedDeviceReference(classDev);
+    BOOLEAN aboveClass = TRUE;
+
+    for (UCHAR depth = 0; cur && depth < INPUT_STACK_MAX_DEPTH; depth++)
+    {
+        if (cur == classDev)
+        {
+            aboveClass = FALSE;
+        }
+        else if (cur->DriverObject && !DriverNameAllowed(cur->DriverObject) &&
+                 !FilterAlreadySeen(cur->DriverObject))
+        {
+            ReportFilter(classId, classDev, cur, depth, aboveClass);
+        }
+
+        PDEVICE_OBJECT lower = IoGetLowerDeviceObject(cur);
+        ObDereferenceObject(cur);
+        cur = lower;
+    }
+    if (cur) ObDereferenceObject(cur);
+}
+
+static VOID ScanClassFilters(const WCHAR *classDriverName, UCHAR classId)
+{
+    PDRIVER_OBJECT classDrv = NULL;
+    if (!NT_SUCCESS(ReferenceClassDriver(classDriverName, &classDrv))) return;
+
+    PDEVICE_OBJECT devs[INPUT_CLASS_ENUM_CAP];
+    ULONG count = 0;
+    if (!NT_SUCCESS(IoEnumerateDeviceObjectList(classDrv, devs, sizeof(devs), &count))) count = 0;
+    if (count > INPUT_CLASS_ENUM_CAP) count = INPUT_CLASS_ENUM_CAP;
+
+    for (ULONG i = 0; i < count; i++)
+    {
+        WalkClassStack(classId, devs[i]);
+        ObDereferenceObject(devs[i]);
+    }
+    ObDereferenceObject(classDrv);
+}
+
+static VOID ScanInputFilters(VOID)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    ScanClassFilters(L"\\Driver\\MouClass", INPUT_INTG_CLASS_MOUSE);
+    ScanClassFilters(L"\\Driver\\KbdClass", INPUT_INTG_CLASS_KBD);
+    g_FilterBaselineDone = TRUE;
+}
+
 NTSTATUS InputIntegrityInit(VOID)
 {
     if (InterlockedCompareExchange(&g_Initialized, 1, 0) != 0) return STATUS_SUCCESS;
@@ -192,6 +372,11 @@ NTSTATUS InputIntegritySnapshot(VOID)
     DiscoverClass(L"\\Driver\\KbdHid",   L"\\Driver\\KbdClass", INPUT_INTG_CLASS_KBD);
     DiscoverClass(L"\\Driver\\i8042prt", L"\\Driver\\MouClass", INPUT_INTG_CLASS_MOUSE);
     DiscoverClass(L"\\Driver\\i8042prt", L"\\Driver\\KbdClass", INPUT_INTG_CLASS_KBD);
+
+    RtlZeroMemory(g_FilterSeen, sizeof(g_FilterSeen));
+    g_FilterSeenCount = 0;
+    g_FilterBaselineDone = FALSE;
+    ScanInputFilters();
 
     return STATUS_SUCCESS;
 }
@@ -239,5 +424,6 @@ NTSTATUS InputIntegrityVerify(VOID)
         (VOID)EventsReportTamper(AC_TAMPER_REASON_INPUT, (PVOID)(ULONG_PTR)observed);
     }
 
+    ScanInputFilters();
     return STATUS_SUCCESS;
 }

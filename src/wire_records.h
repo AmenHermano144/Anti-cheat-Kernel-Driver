@@ -53,6 +53,8 @@
 #define WIRE_REC_REG_EVENT      0x6E
 #define WIRE_REC_TIME_SHIFT     0x6F
 #define WIRE_REC_PERIPHERAL     0x70
+#define WIRE_REC_HAL_DISPATCH   0x71
+#define WIRE_REC_INPUT_FILTER   0x72
 #define WIRE_REC_TEARDOWN       0x02
 
 #define MP_VERDICT_WAITING      0
@@ -243,6 +245,11 @@ typedef struct _WIRE_HWID_HELLO
     UCHAR   SystemUuid[16];
     ULONG   RamModuleCount;
 } WIRE_HWID_HELLO, *PWIRE_HWID_HELLO;
+
+// for nmi samples: Address = interrupted rip, SizeInBytes = interrupted rsp,
+// PoolTag = cpu index
+#define UNBACKED_FLAG_ODD_TAG         0x00000001
+#define UNBACKED_FLAG_NMI_RIP         0x00000100
 
 typedef struct _WIRE_UNBACKED_EXEC
 {
@@ -521,6 +528,8 @@ typedef struct _WIRE_IOMMU_REPORT
 #define ST_FLAG_UNBACKED_WIN32    0x00000008
 #define ST_FLAG_FOREIGN_START     0x00000010
 #define ST_FLAG_NEW_THREAD        0x00000020
+#define ST_FLAG_SYSTEM_THREAD     0x00000040
+#define ST_FLAG_TRAMPOLINE        0x00000080
 #define ST_FLAG_SUSPICIOUS        0x00001000
 
 typedef struct _WIRE_SUS_THREAD
@@ -860,4 +869,45 @@ typedef struct _WIRE_PERIPHERAL
     USHORT  InstancePathLen;
     WCHAR   InstancePath[160];
 } WIRE_PERIPHERAL, *PWIRE_PERIPHERAL;
+
+#define HAL_DISPATCH_TABLE_PRIVATE        1
+#define HAL_DISPATCH_TABLE_PUBLIC         2
+
+#define HD_FLAG_DRIFT                     0x00000001
+#define HD_FLAG_UNBACKED                  0x00000002
+#define HD_FLAG_BASELINE                  0x00000004
+
+typedef struct _WIRE_HAL_DISPATCH
+{
+    ULONG   TableId;
+    ULONG   Index;
+    ULONG   Flags;
+    ULONG   Reserved;
+    ULONG64 TableVa;
+    ULONG64 Baseline;
+    ULONG64 Observed;
+    UCHAR   ObservedFirstBytes[32];
+} WIRE_HAL_DISPATCH, *PWIRE_HAL_DISPATCH;
+
+#define INPUT_FILTER_FLAG_BASELINE        0x00000001
+#define INPUT_FILTER_FLAG_NEW             0x00000002
+#define INPUT_FILTER_FLAG_UNBACKED        0x00000004
+#define INPUT_FILTER_FLAG_ABOVE_CLASS     0x00000008
+#define INPUT_FILTER_FLAG_BELOW_CLASS     0x00000010
+
+typedef struct _WIRE_INPUT_FILTER
+{
+    ULONG64 ClassDevice;
+    ULONG64 FilterDevice;
+    ULONG64 DriverStart;
+    ULONG   DriverSize;
+    ULONG   Flags;
+    UCHAR   DeviceClass;
+    UCHAR   Depth;
+    USHORT  DriverNameLen;
+    USHORT  ImagePathLen;
+    USHORT  Reserved;
+    WCHAR   DriverName[64];
+    WCHAR   ImagePath[160];
+} WIRE_INPUT_FILTER, *PWIRE_INPUT_FILTER;
 #pragma pack(pop)
