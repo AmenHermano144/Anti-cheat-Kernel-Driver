@@ -29,7 +29,11 @@ static AC_GATE_STATE g_Gate;
 // retro strip writes GrantedAccessBits straight into foreign handle tables
 // through an undocumented entry layout; the sweep reports either way, the
 // write waits for a signed push once the layout is confirmed per build.
-static const AC_HANDLER_ID kDefaultOff[] = { AC_H_HVTRAP, AC_H_NTDLLDIFF, AC_H_RETROSTRIP };
+// hv msr probes write lstar/debugctl for a few instructions; same treatment.
+// the ioctl tap swaps a foreign driver's dispatch slot and has to stay in
+// front of it until unload.
+static const AC_HANDLER_ID kDefaultOff[] = { AC_H_HVTRAP, AC_H_NTDLLDIFF, AC_H_RETROSTRIP, AC_H_HVMSR,
+                                             AC_H_IOCTLTRACE };
 
 static VOID HandlerGateSetDefaults(UCHAR flags[AC_GATE_FLAG_BYTES])
 {

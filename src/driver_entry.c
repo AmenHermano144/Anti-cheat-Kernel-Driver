@@ -45,6 +45,8 @@
 #include "periph_guard.h"
 #include "handle_sweep.h"
 #include "hal_dispatch.h"
+#include "dispatch_guard.h"
+#include "ioctl_trace.h"
 
 CORE_AC_GLOBAL g_Core;
 
@@ -168,6 +170,7 @@ static VOID CoreDeferredInit(PVOID Context)
 
     (VOID)KldrSnapshotModules();
     (VOID)Pml4InitSnapshot();
+    (VOID)IoctlTraceInit();
     (VOID)ByovdScannerInit();
     (VOID)GameIntegrityInit();
     (VOID)HwidCollectBoot();
@@ -247,6 +250,7 @@ static VOID CoreDeferredInit(PVOID Context)
     (VOID)SsdtIntegrityInit();
     (VOID)SsdtIntegrityBaseline();
     (VOID)HalDispatchGuardBaseline();
+    (VOID)DispatchGuardBaseline();
 
     // dxgk baseline is lazy — dxgkrnl is usually not resident yet at this
     // point. init stores the name hash; baseline retries from the
@@ -522,6 +526,7 @@ static VOID CorePollWorker(PVOID Context)
             if (HandlerGateAllowed(AC_H_ENV))        (VOID)HvProbeVerify();
             if (HandlerGateAllowed(AC_H_SSDT))       (VOID)SsdtIntegrityVerify();
             if (HandlerGateAllowed(AC_H_HALDISPATCH)) (VOID)HalDispatchGuardVerify();
+            if (HandlerGateAllowed(AC_H_DISPATCHGUARD)) (VOID)DispatchGuardVerify();
             if (HandlerGateAllowed(AC_H_DXGK))       (VOID)DxgkGuardVerify();
             if (HandlerGateAllowed(AC_H_HVDEEP))     (VOID)HvDeepVerify();
             if (HandlerGateAllowed(AC_H_FORENSIC))   (VOID)ForensicGuardVerify();
@@ -568,6 +573,8 @@ VOID CoreDriverUnload(PDRIVER_OBJECT DriverObject)
     }
 
     NmiWatchdogUnregister();
+    IoctlTraceShutdown();
+    DispatchGuardShutdown();
     PeriphGuardStop();
     ForensicGuardStop();
     FsFilterStop();

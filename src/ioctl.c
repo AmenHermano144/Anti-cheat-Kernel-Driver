@@ -210,8 +210,13 @@ static NTSTATUS DispatchOperation(ULONG op,
         return ChannelAcceptBlob(CHANNEL_BLOB_GENERIC, (PVOID)body, bodyLen);
 
     case AC_OP_REPORT_WINDOW:
-        if (!body || bodyLen < sizeof(OVERLAY_WINDOW_REPORT)) return STATUS_INVALID_PARAMETER;
-        return OverlayDetectEvaluateReport((const OVERLAY_WINDOW_REPORT *)body);
+    {
+        if (!body || bodyLen < (ULONG)OVERLAY_WINDOW_REPORT_V1_SIZE) return STATUS_INVALID_PARAMETER;
+        OVERLAY_WINDOW_REPORT win;
+        RtlZeroMemory(&win, sizeof(win));
+        RtlCopyMemory(&win, body, min(bodyLen, (ULONG)sizeof(win)));
+        return OverlayDetectEvaluateReport(&win);
+    }
 
     case AC_OP_QUERY_OVERLAY_FLAG:
     {

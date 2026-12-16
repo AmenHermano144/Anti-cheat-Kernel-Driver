@@ -55,6 +55,8 @@
 #define WIRE_REC_PERIPHERAL     0x70
 #define WIRE_REC_HAL_DISPATCH   0x71
 #define WIRE_REC_INPUT_FILTER   0x72
+#define WIRE_REC_DISPATCH_HOOK  0x73
+#define WIRE_REC_IOCTL_TRACE    0x74
 #define WIRE_REC_TEARDOWN       0x02
 
 #define MP_VERDICT_WAITING      0
@@ -332,7 +334,7 @@ typedef struct _WIRE_OVERLAY_DETECT
     ULONG   Style;
     ULONG   ExStyle;
     ULONG   DetectFlags;
-    ULONG   Reserved;
+    ULONG   DisplayAffinity;
     USHORT  ClassNameLen;
     USHORT  TitleLen;
     WCHAR   ClassName[64];
@@ -581,6 +583,11 @@ typedef struct _WIRE_TPM_ATTEST_REPORT
     UCHAR   Pcr14Sha256[32];
     UCHAR   BundleSha256[32];
     CHAR    VendorString[8];
+    USHORT  MmioVendorId;
+    USHORT  MmioDeviceId;
+    UCHAR   MmioStartMethod;
+    UCHAR   MmioInterfaceType;
+    USHORT  Reserved1;
 } WIRE_TPM_ATTEST_REPORT, *PWIRE_TPM_ATTEST_REPORT;
 
 #define SSDT_HOOK_FLAG_SYSCALL_DRIFT        0x00000001
@@ -664,7 +671,13 @@ typedef struct _WIRE_DXGK_HOOK
 #define HVD_FLAG_XCR0_UNSUPPORTED     0x00000100
 #define HVD_FLAG_HIDDEN_HV_LEAF       0x00000200
 #define HVD_FLAG_CPU_MISMATCH         0x00000400
+#define HVD_FLAG_LSTAR_SHADOW         0x00000800
+#define HVD_FLAG_LSTAR_RESTORE        0x00001000
+#define HVD_FLAG_DEBUGCTL_IGNORED     0x00002000
+#define HVD_FLAG_DEBUGCTL_FAULTED     0x00004000
+#define HVD_FLAG_UMWAIT_MISMATCH      0x00008000
 #define HVD_FLAG_TRAP_SKIPPED         0x00010000
+#define HVD_FLAG_MSR_SKIPPED          0x00020000
 
 #define HVD_MISMATCH_LEAF1            0x00000001
 #define HVD_MISMATCH_LEAF7            0x00000002
@@ -701,6 +714,11 @@ typedef struct _WIRE_HV_DEEP
     ULONG   MismatchCount;
     ULONG   FirstMismatchCpu;
     ULONG   MismatchLeafMask;
+
+    ULONG   MsrProbeCpu;
+    ULONG   Reserved1;
+    ULONG64 LstarReadback;
+    ULONG64 DebugCtlReadback;
 } WIRE_HV_DEEP, *PWIRE_HV_DEEP;
 
 #define SELF_INTG_FLAG_DRIFT          0x00000001
@@ -910,4 +928,46 @@ typedef struct _WIRE_INPUT_FILTER
     WCHAR   DriverName[64];
     WCHAR   ImagePath[160];
 } WIRE_INPUT_FILTER, *PWIRE_INPUT_FILTER;
+
+#define DG_FLAG_DRIFT                     0x00000001
+#define DG_FLAG_UNBACKED                  0x00000002
+#define DG_FLAG_FOREIGN_MODULE            0x00000004
+#define DG_FLAG_BASELINE                  0x00000008
+
+typedef struct _WIRE_DISPATCH_HOOK
+{
+    ULONG   MajorFunction;
+    ULONG   Flags;
+    ULONG64 DriverStart;
+    ULONG   DriverSize;
+    USHORT  DriverNameLen;
+    USHORT  Reserved;
+    ULONG64 Baseline;
+    ULONG64 Observed;
+    ULONG64 ObservedModuleBase;
+    WCHAR   DriverName[32];
+    UCHAR   ObservedFirstBytes[32];
+} WIRE_DISPATCH_HOOK, *PWIRE_DISPATCH_HOOK;
+
+#define IOCTL_TRACE_FLAG_KERNEL_CALLER    0x00000001
+#define IOCTL_TRACE_FLAG_UNBACKED_CALLER  0x00000002
+#define IOCTL_TRACE_FLAG_PROTECTED_GAME   0x00000004
+
+typedef struct _WIRE_IOCTL_TRACE
+{
+    ULONG64 ProcessId;
+    ULONG64 ThreadId;
+    ULONG   IoControlCode;
+    ULONG   InputLength;
+    ULONG   OutputLength;
+    ULONG   Flags;
+    ULONG   HitCount;
+    ULONG   Reserved;
+    ULONG64 DeviceObject;
+    ULONG64 UnbackedFrame;
+    UCHAR   ProcessImageName[16];
+    USHORT  DriverNameLen;
+    USHORT  Reserved1;
+    WCHAR   DriverName[64];
+} WIRE_IOCTL_TRACE, *PWIRE_IOCTL_TRACE;
 #pragma pack(pop)

@@ -170,3 +170,9 @@ typedef struct _SYSTEM_KERNEL_DEBUGGER_INFORMATION
 #define CORE_FW_PROVIDER_ACPI           'ACPI'
 #define CORE_FW_PROVIDER_RSMB           'RSMB'
 #define CORE_FW_PROVIDER_FIRM           'FIRM'
+
+// provider ids are msvc multichar literals, but acpi table ids are compared
+// against the header signature as it sits in memory: 'DMAR' would look for
+// "RAMD". build them byte by byte instead.
+#define CORE_ACPI_TABLE_ID(a, b, c, d) \
+    ((ULONG)(UCHAR)(a) | ((ULONG)(UCHAR)(b) << 8) | ((ULONG)(UCHAR)(c) << 16) | ((ULONG)(UCHAR)(d) << 24))

@@ -243,8 +243,122 @@ static VOID TaEmitWireReport(const TPM_ATTEST_REPORT *rep)
     RtlCopyMemory(w.Pcr14Sha256,    rep->Pcr14Sha256,    32);
     RtlCopyMemory(w.BundleSha256,   rep->BundleSha256,   32);
     RtlCopyMemory(w.VendorString,   rep->VendorString,   sizeof(w.VendorString));
+    w.MmioVendorId      = rep->MmioVendorId;
+    w.MmioDeviceId      = rep->MmioDeviceId;
+    w.MmioStartMethod   = rep->MmioStartMethod;
+    w.MmioInterfaceType = rep->MmioInterfaceType;
 
     (VOID)EventsReportTpmAttest(&w);
+}
+
+#define TA_TPM2_MIN_LEN            52
+#define TA_TPM2_OFF_CONTROL_AREA   40
+#define TA_TPM2_OFF_START_METHOD   48
+#define TA_START_FIFO_MMIO         6
+#define TA_START_CRB               7
+#define TA_START_CRB_ACPI          8
+#define TA_FIFO_BASE               0xFED40000ULL
+#define TA_FIFO_DID_VID            0xF00
+#define TA_CRB_INTF_ID             0x30
+#define TA_CRB_INTF_TYPE_CRB       1
+#define TA_FW_TABLE_BUF            256
+
+typedef struct _TA_FW_TABLE_INFO
+{
+    ULONG ProviderSignature;
+    ULONG Action;
+    ULONG TableID;
+    ULONG TableBufferLength;
+    UCHAR TableBuffer[TA_FW_TABLE_BUF];
+} TA_FW_TABLE_INFO;
+
+#define TA_MFR(a, b, c, d) (((ULONG)(a) << 24) | ((ULONG)(b) << 16) | ((ULONG)(c) << 8) | (ULONG)(d))
+
+// pci vendor id in the interface register vs the tpm manufacturer the
+// command interface answers with. both come from the same silicon; an ek
+// spoofer sitting in tpm.sys rewrites the command answers but cannot touch
+// what the mmio register reads back.
+static const struct { USHORT Vid; ULONG Mfr; } kTpmVendors[] =
+{
+    { 0x8086, TA_MFR('I', 'N', 'T', 'C') },
+    { 0x1022, TA_MFR('A', 'M', 'D', 0)   },
+    { 0x1022, TA_MFR('A', 'M', 'D', ' ') },
+    { 0x15D1, TA_MFR('I', 'F', 'X', 0)   },
+    { 0x104A, TA_MFR('S', 'T', 'M', ' ') },
+    { 0x1050, TA_MFR('N', 'T', 'C', 0)   },
+    { 0x1050, TA_MFR('W', 'E', 'C', 0)   },
+    { 0x1414, TA_MFR('M', 'S', 'F', 'T') },
+};
+
+static BOOLEAN TaReadMmio32(ULONG64 pa, ULONG *out)
+{
+    PHYSICAL_ADDRESS phys;
+    phys.QuadPart = (LONGLONG)(pa & ~(ULONG64)(PAGE_SIZE - 1));
+
+    // MmMapIoSpaceEx refuses ram owned by the memory manager, so a control
+    // area that lives in dram (amd ftpm) simply fails here instead of
+    // aliasing cached memory as uncached
+    PUCHAR va = (PUCHAR)MmMapIoSpaceEx(phys, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    if (!va) return FALSE;
+    *out = READ_REGISTER_ULONG((volatile ULONG *)(va + (pa & (PAGE_SIZE - 1))));
+    MmUnmapIoSpace(va, PAGE_SIZE);
+    return TRUE;
+}
+
+static VOID TaCheckMmioVendor(TPM_ATTEST_REPORT *rep)
+{
+    TA_FW_TABLE_INFO q;
+    RtlZeroMemory(&q, sizeof(q));
+    q.ProviderSignature = CORE_FW_PROVIDER_ACPI;
+    q.Action = CORE_FW_ACTION_GET;
+    q.TableID = CORE_ACPI_TABLE_ID('T', 'P', 'M', '2');
+    q.TableBufferLength = TA_FW_TABLE_BUF;
+
+    ULONG ret = 0;
+    if (!NT_SUCCESS(ZwQuerySystemInformation(CORE_SysFirmwareTableInformation, &q, sizeof(q), &ret))) return;
+    if (q.TableBufferLength < TA_TPM2_MIN_LEN) return;
+
+    ULONG64 control = *(ULONG64 UNALIGNED *)(q.TableBuffer + TA_TPM2_OFF_CONTROL_AREA);
+    ULONG start = *(ULONG UNALIGNED *)(q.TableBuffer + TA_TPM2_OFF_START_METHOD);
+    rep->MmioStartMethod = (UCHAR)start;
+
+    ULONG lo = 0, hi = 0;
+    if (start == TA_START_CRB || start == TA_START_CRB_ACPI)
+    {
+        ULONG64 locality0 = control & ~(ULONG64)(PAGE_SIZE - 1);
+        if (!locality0) return;
+        if (!TaReadMmio32(locality0 + TA_CRB_INTF_ID, &lo) ||
+            !TaReadMmio32(locality0 + TA_CRB_INTF_ID + 4, &hi)) return;
+
+        rep->MmioInterfaceType = (UCHAR)(lo & 0xF);
+        if (rep->MmioInterfaceType != TA_CRB_INTF_TYPE_CRB) return;
+        rep->MmioVendorId = (USHORT)(hi & 0xFFFF);
+        rep->MmioDeviceId = (USHORT)(hi >> 16);
+    }
+    else if (start == TA_START_FIFO_MMIO)
+    {
+        if (!TaReadMmio32(TA_FIFO_BASE + TA_FIFO_DID_VID, &lo)) return;
+        rep->MmioVendorId = (USHORT)(lo & 0xFFFF);
+        rep->MmioDeviceId = (USHORT)(lo >> 16);
+    }
+    else
+    {
+        return;
+    }
+
+    if (rep->MmioVendorId == 0 || rep->MmioVendorId == 0xFFFF) return;
+    rep->Flags |= TPM_ATTEST_FLAG_MMIO_READ;
+
+    if (!(rep->Flags & TPM_ATTEST_FLAG_MANUFACTURER_KNOWN)) return;
+
+    BOOLEAN vidKnown = FALSE;
+    for (ULONG i = 0; i < ARRAYSIZE(kTpmVendors); i++)
+    {
+        if (kTpmVendors[i].Vid != rep->MmioVendorId) continue;
+        vidKnown = TRUE;
+        if (kTpmVendors[i].Mfr == rep->Manufacturer) return;
+    }
+    if (vidKnown) rep->Flags |= TPM_ATTEST_FLAG_MMIO_VENDOR_MISMATCH | TPM_ATTEST_FLAG_SUSPICIOUS;
 }
 
 static NTSTATUS TaComputeBundle(TPM_ATTEST_REPORT *rep)
@@ -357,6 +471,8 @@ static NTSTATUS TaCollect(TPM_ATTEST_REPORT *rep, const UCHAR *nonce, BOOLEAN ha
     }
 
     ZwClose(tpm);
+
+    TaCheckMmioVendor(rep);
 
     const BOOLEAN ekReady = (rep->Flags & TPM_ATTEST_FLAG_EK_NAME_EXTRACTED) != 0;
 

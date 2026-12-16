@@ -48,6 +48,9 @@ typedef enum _AC_HANDLER_ID
     AC_H_RETROSTRIP    = 0x29,
     AC_H_HALDISPATCH   = 0x2A,
     AC_H_NMISAMPLE     = 0x2B,
+    AC_H_HVMSR         = 0x2C,
+    AC_H_DISPATCHGUARD = 0x2D,
+    AC_H_IOCTLTRACE    = 0x2E,
 
     AC_HANDLER_COUNT   = 0x40,
 } AC_HANDLER_ID;

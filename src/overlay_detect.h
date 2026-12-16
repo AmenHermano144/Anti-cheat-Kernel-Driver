@@ -15,6 +15,11 @@
 #define OVERLAY_FLAG_FOREIGN_PARENT       0x00000400
 #define OVERLAY_FLAG_KNOWN_CLASS          0x00000800
 #define OVERLAY_FLAG_SUSPICIOUS           0x00001000
+#define OVERLAY_FLAG_CAPTURE_EXCLUDED     0x00002000
+#define OVERLAY_FLAG_CAPTURE_MONITOR      0x00004000
+
+#define OVERLAY_WDA_MONITOR               0x00000001
+#define OVERLAY_WDA_EXCLUDEFROMCAPTURE    0x00000011
 
 typedef struct _OVERLAY_WINDOW_REPORT
 {
@@ -27,7 +32,13 @@ typedef struct _OVERLAY_WINDOW_REPORT
     USHORT  TitleBytes;
     WCHAR   ClassName[64];
     WCHAR   Title[128];
+    // appended; older companions send the struct without these and ioctl.c
+    // zero-fills them
+    ULONG   DisplayAffinity;
+    ULONG   Reserved;
 } OVERLAY_WINDOW_REPORT, *POVERLAY_WINDOW_REPORT;
+
+#define OVERLAY_WINDOW_REPORT_V1_SIZE  FIELD_OFFSET(OVERLAY_WINDOW_REPORT, DisplayAffinity)
 
 NTSTATUS OverlayDetectInit(VOID);
 VOID     OverlayDetectShutdown(VOID);

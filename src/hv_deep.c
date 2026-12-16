@@ -4,6 +4,9 @@
 #include "events.h"
 #include "handler_gate.h"
 #include "wire_records.h"
+#include "anti_tamper.h"
+#include "hvci_require.h"
+#include "vbs_require.h"
 
 #define HVD_EFLAGS_TF               0x100u
 #define HVD_CR4_OSXSAVE             (1ULL << 18)
@@ -277,6 +280,135 @@ static VOID RunCr3Timing(PWIRE_HV_DEEP rep)
         rep->Flags |= HVD_FLAG_CR3_DRIFT;
 }
 
+#define HVD_MSR_LSTAR               0xC0000082
+#define HVD_MSR_DEBUGCTL            0x000001D9
+#define HVD_MSR_UMWAIT_CONTROL      0x000000E1
+#define HVD_DEBUGCTL_LBR            0x1ULL
+#define HVD_DEBUGCTL_BTF            0x2ULL
+#define HVD_LEAF7_ECX_WAITPKG       (1u << 5)
+#define HVD_LEAF7_EDX_ARCH_LBR      (1u << 19)
+
+// with vbs the secure kernel's hyperguard owns lstar and bugchecks on a
+// write, and under any visible hypervisor these msrs are legitimately
+// virtualized. the probes only mean something on a box that claims to be
+// bare metal, which is exactly where a hidden cheat vmm would sit.
+static BOOLEAN MsrProbesSafe(const WIRE_HV_DEEP *rep)
+{
+    if (rep->Leaf1Ecx & HVD_LEAF1_ECX_HV) return FALSE;
+
+    VBS_REQUIRE_REPORT vbs;
+    if (!NT_SUCCESS(VbsRequireCopyReport(&vbs)) || vbs.SecureKernelRunning) return FALSE;
+
+    HVCI_REQUIRE_REPORT hvci;
+    if (!NT_SUCCESS(HvciRequireCopyReport(&hvci)) || hvci.HvciKmciEnabled) return FALSE;
+
+    return TRUE;
+}
+
+// write a known value, read it back, put the original back, all at
+// HIGH_LEVEL so nothing on this cpu can syscall or branch-trace in between.
+// a vmm that drops or shadows guest writes to hide its own syscall hook or
+// to keep lbr/btf for itself returns something other than what was written.
+static ULONG ProbeMsrsOnCpu(ULONG cpu, ULONG64 debugMask, PWIRE_HV_DEEP rep)
+{
+    ULONG flags = 0;
+    const ULONG64 probe = (ULONG64)(ULONG_PTR)&MsrProbesSafe;
+
+    KIRQL old;
+    KeRaiseIrql(HIGH_LEVEL, &old);
+    AcTamperMsrProbeEnter(cpu);
+
+    ULONG64 lstar = __readmsr(HVD_MSR_LSTAR);
+    __writemsr(HVD_MSR_LSTAR, probe);
+    ULONG64 lstarRb = __readmsr(HVD_MSR_LSTAR);
+    __writemsr(HVD_MSR_LSTAR, lstar);
+    if (__readmsr(HVD_MSR_LSTAR) != lstar)
+    {
+        __writemsr(HVD_MSR_LSTAR, lstar);
+        flags |= HVD_FLAG_LSTAR_RESTORE;
+    }
+    if (lstarRb != probe) flags |= HVD_FLAG_LSTAR_SHADOW;
+
+    ULONG64 dbgRb = 0;
+    __try
+    {
+        ULONG64 dbg = __readmsr(HVD_MSR_DEBUGCTL);
+        __writemsr(HVD_MSR_DEBUGCTL, dbg ^ debugMask);
+        dbgRb = __readmsr(HVD_MSR_DEBUGCTL);
+        __writemsr(HVD_MSR_DEBUGCTL, dbg);
+        if ((dbgRb ^ dbg) != debugMask) flags |= HVD_FLAG_DEBUGCTL_IGNORED;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        flags |= HVD_FLAG_DEBUGCTL_FAULTED;
+    }
+
+    AcTamperMsrProbeLeave(cpu);
+    KeLowerIrql(old);
+
+    if (flags && rep->MsrProbeCpu == (ULONG)-1)
+    {
+        rep->MsrProbeCpu = cpu;
+        rep->LstarReadback = lstarRb;
+        rep->DebugCtlReadback = dbgRb;
+    }
+    return flags;
+}
+
+// UMWAIT_CONTROL exists exactly when cpuid enumerates waitpkg. a lazy vmm
+// answers unknown msrs with zero instead of #gp, or #gps a real one it
+// never wired up; either way the msr and cpuid stop agreeing. read only,
+// and at passive, since the #gp is the expected path on most parts.
+static ULONG ProbeUmwaitOnCpu(BOOLEAN waitpkg)
+{
+    BOOLEAN faulted = FALSE;
+    __try
+    {
+        (VOID)__readmsr(HVD_MSR_UMWAIT_CONTROL);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        faulted = TRUE;
+    }
+    return (waitpkg == faulted) ? HVD_FLAG_UMWAIT_MISMATCH : 0;
+}
+
+static VOID RunMsrProbes(PWIRE_HV_DEEP rep)
+{
+    rep->MsrProbeCpu = (ULONG)-1;
+    if (!MsrProbesSafe(rep))
+    {
+        rep->Flags |= HVD_FLAG_MSR_SKIPPED;
+        return;
+    }
+
+    // with architectural lbr the legacy debugctl.lbr bit is reserved, so only
+    // btf gets toggled there
+    BOOLEAN archLbr = rep->MaxBasicLeaf >= 7 && (rep->Leaf7Edx & HVD_LEAF7_EDX_ARCH_LBR);
+    BOOLEAN waitpkg = rep->MaxBasicLeaf >= 7 && (rep->Leaf7Ecx & HVD_LEAF7_ECX_WAITPKG);
+    ULONG64 debugMask = archLbr ? HVD_DEBUGCTL_BTF : (HVD_DEBUGCTL_LBR | HVD_DEBUGCTL_BTF);
+
+    ULONG count = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+    for (ULONG i = 0; i < count; i++)
+    {
+        PROCESSOR_NUMBER pn;
+        if (!NT_SUCCESS(KeGetProcessorNumberFromIndex(i, &pn))) continue;
+
+        GROUP_AFFINITY affinity;
+        GROUP_AFFINITY previous;
+        RtlZeroMemory(&affinity, sizeof(affinity));
+        affinity.Group = pn.Group;
+        affinity.Mask  = (KAFFINITY)1 << pn.Number;
+        KeSetSystemGroupAffinityThread(&affinity, &previous);
+
+        ULONG cpu = KeGetCurrentProcessorNumberEx(NULL);
+        rep->Flags |= ProbeMsrsOnCpu(cpu, debugMask, rep);
+        rep->Flags |= ProbeUmwaitOnCpu(waitpkg);
+
+        KeRevertToUserGroupAffinityThread(&previous);
+    }
+}
+
 static VOID EmitNewSignals(ULONG flags)
 {
     ULONG fresh = flags & ~g_LastFlags;
@@ -295,6 +427,11 @@ static VOID EmitNewSignals(ULONG flags)
         { HVD_FLAG_CPU_MISMATCH,      TRUST_SEVERITY_MEDIUM, TRUST_CONFIDENCE_MEDIUM },
         { HVD_FLAG_CR3_SLOW,          TRUST_SEVERITY_LOW,    TRUST_CONFIDENCE_LOW    },
         { HVD_FLAG_CR3_DRIFT,         TRUST_SEVERITY_LOW,    TRUST_CONFIDENCE_LOW    },
+        { HVD_FLAG_LSTAR_SHADOW,      TRUST_SEVERITY_HIGH,   TRUST_CONFIDENCE_HIGH   },
+        { HVD_FLAG_LSTAR_RESTORE,     TRUST_SEVERITY_HIGH,   TRUST_CONFIDENCE_HIGH   },
+        { HVD_FLAG_DEBUGCTL_IGNORED,  TRUST_SEVERITY_MEDIUM, TRUST_CONFIDENCE_MEDIUM },
+        { HVD_FLAG_DEBUGCTL_FAULTED,  TRUST_SEVERITY_MEDIUM, TRUST_CONFIDENCE_LOW    },
+        { HVD_FLAG_UMWAIT_MISMATCH,   TRUST_SEVERITY_HIGH,   TRUST_CONFIDENCE_MEDIUM },
     };
 
     for (ULONG i = 0; i < ARRAYSIZE(kMap); i++)
@@ -317,6 +454,7 @@ NTSTATUS HvDeepVerify(VOID)
     RtlZeroMemory(&rep, sizeof(rep));
     rep.BootCookie = CoreBootCookie();
     rep.Epoch      = HandlerGateEpoch();
+    rep.MsrProbeCpu = (ULONG)-1;
 
     ULONG r[4];
     Cpuid(0, 0, r);
@@ -350,6 +488,11 @@ NTSTATUS HvDeepVerify(VOID)
         rep.Flags |= HVD_FLAG_TRAP_SKIPPED;
     }
 
-    EmitNewSignals(rep.Flags & ~HVD_FLAG_TRAP_SKIPPED);
+    // msr write probes are their own gate: they change architectural state
+    // for a few instructions and want a per-build canary before going wide
+    if (HandlerGateAllowed(AC_H_HVMSR)) RunMsrProbes(&rep);
+    else                                rep.Flags |= HVD_FLAG_MSR_SKIPPED;
+
+    EmitNewSignals(rep.Flags & ~(HVD_FLAG_TRAP_SKIPPED | HVD_FLAG_MSR_SKIPPED));
     return ChannelEnqueueRecord(WIRE_REC_HV_DEEP, &rep, sizeof(rep));
 }

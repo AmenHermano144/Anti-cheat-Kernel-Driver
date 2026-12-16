@@ -189,12 +189,12 @@ static NTSTATUS IommuCollect(IOMMU_REQUIRE_REPORT *rep)
         rep->Flags |= IOMMU_FLAG_REG_BOOT_DMA_BLOCK;
     }
 
-    if (IommuCheckAcpiTable('DMAR'))
+    if (IommuCheckAcpiTable(CORE_ACPI_TABLE_ID('D', 'M', 'A', 'R')))
     {
         rep->DmarTablePresent = TRUE;
         rep->Flags |= IOMMU_FLAG_DMAR_TABLE_PRESENT;
     }
-    if (IommuCheckAcpiTable('IVRS'))
+    if (IommuCheckAcpiTable(CORE_ACPI_TABLE_ID('I', 'V', 'R', 'S')))
     {
         rep->IvrsTablePresent = TRUE;
         rep->Flags |= IOMMU_FLAG_IVRS_TABLE_PRESENT;

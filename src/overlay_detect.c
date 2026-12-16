@@ -267,7 +267,16 @@ NTSTATUS OverlayDetectEvaluateReport(const OVERLAY_WINDOW_REPORT *rec)
     if (!rec || !rec->ProcessId) return STATUS_INVALID_PARAMETER;
 
     ULONG flags = ParseStyleFlags(rec);
-    if (!LooksOverlayShaped(flags)) return STATUS_SUCCESS;
+
+    // SetWindowDisplayAffinity is how an external esp stays out of the
+    // game's own screenshots and of obs; a topmost or layered window that
+    // asks for it does not need the full overlay shape to be worth a look
+    if (rec->DisplayAffinity == OVERLAY_WDA_EXCLUDEFROMCAPTURE) flags |= OVERLAY_FLAG_CAPTURE_EXCLUDED;
+    else if (rec->DisplayAffinity == OVERLAY_WDA_MONITOR)       flags |= OVERLAY_FLAG_CAPTURE_MONITOR;
+
+    BOOLEAN hidden = (flags & (OVERLAY_FLAG_CAPTURE_EXCLUDED | OVERLAY_FLAG_CAPTURE_MONITOR)) &&
+                     (flags & (OVERLAY_FLAG_TOPMOST | OVERLAY_FLAG_LAYERED));
+    if (!LooksOverlayShaped(flags) && !hidden) return STATUS_SUCCESS;
 
     HANDLE ownerPid = (HANDLE)(ULONG_PTR)rec->ProcessId;
 
@@ -307,6 +316,10 @@ NTSTATUS OverlayDetectEvaluateReport(const OVERLAY_WINDOW_REPORT *rec)
     {
         suspicious = TRUE;
     }
+    if (hidden && (flags & (OVERLAY_FLAG_UNRELATED_PROCESS | OVERLAY_FLAG_CLICKTHROUGH_COMBO)))
+    {
+        suspicious = TRUE;
+    }
 
     if (!suspicious) return STATUS_SUCCESS;
 
@@ -321,6 +334,7 @@ NTSTATUS OverlayDetectEvaluateReport(const OVERLAY_WINDOW_REPORT *rec)
     wrec.Style = rec->Style;
     wrec.ExStyle = rec->ExStyle;
     wrec.DetectFlags = flags;
+    wrec.DisplayAffinity = rec->DisplayAffinity;
 
     USHORT classBytes = rec->ClassNameBytes;
     if (classBytes > sizeof(wrec.ClassName)) classBytes = sizeof(wrec.ClassName);

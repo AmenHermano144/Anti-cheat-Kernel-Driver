@@ -5,6 +5,7 @@
 #include "wire_records.h"
 #include "crypto.h"
 #include "imports.h"
+#include "ioctl_trace.h"
 
 // hand-curated substrings. these are drivers we've seen in the wild or wanted
 // to track locally; keeping them separate from the loldrivers feed means a
@@ -670,6 +671,7 @@ static VOID ByovdReportDevice(PCUNICODE_STRING entryPath, PCUNICODE_STRING devic
         {
             hit.ImagePathLen = 0;
         }
+        (VOID)IoctlTraceAttach(drv);
         ObDereferenceObject(drv);
     }
 

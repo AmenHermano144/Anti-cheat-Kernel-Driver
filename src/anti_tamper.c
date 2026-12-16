@@ -26,6 +26,26 @@ static volatile LONG   g_NmiFlagsPending = 0;
 static volatile LONG   g_NmiReason = 0;
 static volatile LONG64 g_NmiObserved = 0;
 
+// hv_deep briefly writes lstar/debugctl on purpose; an nmi landing on that
+// cpu inside the window must not read it as tamper or "restore" over it
+static volatile LONG64 g_MsrProbeMask = 0;
+
+VOID AcTamperMsrProbeEnter(ULONG cpu)
+{
+    if (cpu < 64) InterlockedOr64(&g_MsrProbeMask, (LONG64)(1ULL << cpu));
+}
+
+VOID AcTamperMsrProbeLeave(ULONG cpu)
+{
+    if (cpu < 64) InterlockedAnd64(&g_MsrProbeMask, ~(LONG64)(1ULL << cpu));
+}
+
+static BOOLEAN MsrProbeActiveHere(VOID)
+{
+    ULONG cpu = KeGetCurrentProcessorNumberEx(NULL);
+    return cpu < 64 && ((ULONG64)g_MsrProbeMask >> cpu) & 1;
+}
+
 VOID AcTamperInitBootCookie(VOID)
 {
     LARGE_INTEGER perf;
@@ -137,6 +157,7 @@ BOOLEAN AcTamperCheckLstar(VOID)
 BOOLEAN AcTamperCheckLstarFromNmi(VOID)
 {
     if (!InterlockedCompareExchange(&g_Armed, 0, 0)) return TRUE;
+    if (MsrProbeActiveHere()) return TRUE;
 
     ULONG64 cur = __readmsr(IA32_LSTAR_MSR);
     if (cur != g_Core.LstarReference[0])
@@ -153,6 +174,7 @@ BOOLEAN AcTamperCheckLstarFromNmi(VOID)
 BOOLEAN AcTamperCheckDebugCtlFromNmi(VOID)
 {
     BOOLEAN clean = TRUE;
+    if (MsrProbeActiveHere()) return clean;
 
     ULONG64 dbg = __readmsr(IA32_DEBUGCTL_MSR);
     if (dbg & IA32_DEBUGCTL_WATCH)
